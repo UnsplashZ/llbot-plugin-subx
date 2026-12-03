@@ -2,8 +2,10 @@ import { readFile } from 'node:fs/promises'
 import { PNG } from 'pngjs'
 import { describe, expect, it, vi } from 'vitest'
 import { CardRenderer, formatText, renderQr } from '../../../src/core/renderer/index.js'
-import { ImageLoader, inspectRasterImage } from '../../../src/core/renderer/images.js'
-import { isNightModeActive } from '../../../src/core/renderer/theme.js'
+import { collectCardImageUrls, ImageLoader, inspectRasterImage } from '../../../src/core/renderer/images.js'
+import { buildCardLayout, type Element } from '../../../src/core/renderer/layout.js'
+import { iconUri } from '../../../src/core/renderer/icons.js'
+import { isNightModeActive, resolveCardTheme } from '../../../src/core/renderer/theme.js'
 import { getBundledFontPaths, loadBundledFonts } from '../../../src/core/renderer/wasm.js'
 import type { CardData, HttpClient } from '../../../src/types.js'
 import { offlineHttp, options, primaryCards, webpFixtures } from '../../fixtures/renderer.js'
@@ -12,6 +14,161 @@ const simple: CardData = { type: 'generic', title: '中文预览', url: '', id: 
 const renderer = new CardRenderer(offlineHttp, options)
 const artwork = primaryCards[0].cover!
 const imageSources = ['data URI', 'HTTP'] as const
+
+function nodes(element: Element): Element[] {
+  return [element, ...(element.props.children ?? []).flatMap(child => typeof child === 'string' ? [] : nodes(child))]
+}
+function find(element: Element, role: string): Element[] {
+  return nodes(element).filter(node => node.props['data-layout'] === role)
+}
+function words(element: Element): string {
+  return (element.props.children ?? []).map(child => typeof child === 'string' ? child : words(child)).join('')
+}
+async function layout(card: CardData, showId = true, night = false): Promise<Element> {
+  const theme = resolveCardTheme(card, { ...options, nightMode: night ? 'on' : 'off' })
+  const images = await new ImageLoader(offlineHttp).loadMany(collectCardImageUrls(card))
+  return buildCardLayout(card, theme, images, showId)
+}
+
+describe('original card layout contracts', () => {
+  it('places the illustrated badge outside the translucent card and omits the watermark and QR footer', async () => {
+    const card = { ...primaryCards[0], id: 'hidden-id', url: 'https://example.test/hidden' }
+    const tree = await layout(card)
+    const children = tree.props.children as Element[]
+    expect(children.map(child => child.props['data-layout'])).toEqual(['type-badge', 'card'])
+    expect(tree.props.style).toMatchObject({ width: 1100, padding: 24, borderRadius: 20 })
+    expect(children[0].props.style).toMatchObject({ fontSize: 28, fontWeight: 700, padding: '16px 28px', gap: 12, marginBottom: 20, marginLeft: 6, borderRadius: 18, alignSelf: 'flex-start' })
+    expect(children[1].props.style).toMatchObject({ padding: 28, borderRadius: 18, backgroundColor: 'rgba(255, 255, 255, 0.78)' })
+    expect(find(tree, 'type-icon')[0].props).toMatchObject({ src: expect.stringContaining('data:image/svg+xml;base64,'), style: { width: 28, height: 28 } })
+    expect(words(tree)).not.toMatch(/SubX|扫码查看|hidden-id|example.test/)
+    expect(JSON.stringify(await layout(card, false))).toBe(JSON.stringify(tree))
+    const dark = await layout(card, true, true)
+    expect(find(dark, 'card')[0].props.style.backgroundColor).toBe('rgba(23, 27, 33, 0.80)')
+    expect(dark.props.style.backgroundImage).toContain('rgba(6, 10, 18, 0.34)')
+  })
+  it('renders metadata immediately under the author name, SVG verification, frames and decorations', async () => {
+    const card: CardData = { ...primaryCards[0], author: { name: '作者', avatar: artwork.url, verifyType: 0, level: 6,
+      pendant: artwork.url, decorationCard: artwork.url, fanNumber: '00123', fanColor: '#112233' } }
+    const tree = await layout(card)
+    expect(find(tree, 'avatar-wrapper')[0].props.style).toMatchObject({ width: 128, height: 128 })
+    expect(find(tree, 'avatar')[0].props.style).toMatchObject({ width: 76, height: 76 })
+    expect(find(tree, 'avatar-frame')[0].props.style).toMatchObject({ width: 128, height: 128, position: 'absolute' })
+    const verification = find(tree, 'verify-badge')[0]
+    expect(verification.props.style).toMatchObject({ width: 30, height: 30, position: 'absolute' })
+    expect(Buffer.from(verification.props.src!.split(',')[1], 'base64').toString()).toContain('#FFC62E')
+    expect(find(tree, 'author-name')[0].props.style).toMatchObject({ fontSize: 36, fontWeight: 700 })
+    expect(words(find(tree, 'author-level')[0])).toBe('Lv6')
+    expect(find(tree, 'author-level')[0].props.style.backgroundColor).toBe('#FF0000')
+    expect((find(tree, 'author-info')[0].props.children as Element[]).map(node => node.props['data-layout'])).toEqual(['author-name-row', 'pub-time'])
+    expect(words(find(tree, 'pub-time')[0])).toContain(' • 时长: 5:18')
+    expect(words(find(tree, 'fan-number')[0])).toBe('No.00123')
+    expect(find(tree, 'fan-number')[0].props.style.color).toBe('#112233')
+    expect(words(tree)).not.toContain('认证')
+    const plain = await layout({ ...card, author: { ...card.author!, pendant: undefined, verifyType: 1 } })
+    expect(find(plain, 'avatar')[0].props.style).toMatchObject({ width: 96, height: 96 })
+    expect(Buffer.from(find(plain, 'verify-badge')[0].props.src!.split(',')[1], 'base64').toString()).toContain('#4AC7FF')
+  })
+  it('centers the profile, keeps UID profile-only and displays VIP and compact statistics', async () => {
+    const card: CardData = { ...primaryCards[5], author: { ...primaryCards[5].author!, level: 5, vipLabel: '年度大会员' } }
+    const tree = await layout(card)
+    expect(find(tree, 'user-content')[0].props.style.alignItems).toBe('center')
+    expect(find(tree, 'avatar')[0].props.style.width).toBe(150)
+    expect(words(find(tree, 'user-id')[0])).toBe(`UID: ${card.id}`)
+    expect(find(await layout(card, false), 'user-id')).toHaveLength(0)
+    expect(words(find(tree, 'vip-label')[0])).toBe('年度大会员')
+    expect(find(tree, 'user-stats')[0].props.style).toMatchObject({ justifyContent: 'center', borderRadius: 12 })
+  })
+  it.each(['', '#原神# #妮露#'])('does not repeat a dynamic opening line as a title: %s', async title => {
+    const card: CardData = { ...simple, type: 'dynamic', title, description: '#原神# #妮露#\n#生日快乐#\n下一行' }
+    const tree = await layout(card)
+    expect(find(tree, 'title')).toHaveLength(0)
+    const body = find(tree, 'text-content')[0]
+    expect(body.props.style).toMatchObject({ fontSize: 30, lineHeight: 1.75, whiteSpace: 'pre-wrap' })
+    expect(words(body)).toBe(card.description)
+    expect(nodes(body).filter(node => node.props.style.color === '#00A1D6')).toHaveLength(3)
+    expect(JSON.stringify(await layout(card, true, true))).toContain('#4FC3F7')
+    expect(find(await layout({ ...card, title: '独立标题' }), 'title')).toHaveLength(1)
+    expect(formatText({ ...card, title: '' }).split('\n')[0]).toBe('[动态] #原神# #妮露#')
+    expect(formatText({ ...card, title: '', description: '' }).split('\n')[0]).toBe('[动态] 动态')
+  })
+  it.each([{ width: 1000, height: 1300, expected: 1292 }, { width: 600, height: 1800, expected: 1500 }])('preserves single-image proportions and the 1500px cap: $height', async dimensions => {
+    const tree = await layout({ ...simple, type: 'dynamic', images: [{ ...artwork, ...dimensions }] })
+    expect(find(tree, 'single-image')[0].props.style).toMatchObject({ width: 994, height: dimensions.expected, objectPosition: 'top' })
+    expect(find(tree, 'image-type-badge')).toHaveLength(dimensions.height / dimensions.width >= 1.8 ? 1 : 0)
+  })
+  it('rasterizes the entire single portrait rather than a fixed-height crop', async () => {
+    const portrait = new PNG({ width: 200, height: 260 })
+    for (let offset = 0; offset < portrait.data.length; offset += 4) {
+      portrait.data.set(offset < portrait.data.length / 2 ? [240, 35, 70, 255] : [20, 160, 240, 255], offset)
+    }
+    const card: CardData = { ...simple, type: 'dynamic', images: [{ url: `data:image/png;base64,${PNG.sync.write(portrait).toString('base64')}` }] }
+    const png = PNG.sync.read(await renderer.render(card))
+    expect(png.height).toBeGreaterThan(1400)
+    expect(countPixels(png, [240, 35, 70, 255])).toBeGreaterThan(600_000)
+    expect(countPixels(png, [20, 160, 240, 255])).toBeGreaterThan(600_000)
+  })
+  it('wraps highlighted topics inline and preserves explicit and blank lines in raster output', async () => {
+    const plain = await renderer.render({ ...simple, type: 'dynamic', title: '', description: '#话题# 正文' })
+    const wrapped = await renderer.render({ ...simple, type: 'dynamic', title: '', description: `#话题# ${'这是很长的一行正文'.repeat(8)}` })
+    const multiline = await renderer.render({ ...simple, type: 'dynamic', title: '', description: '#话题#\r\n\r\n正文' })
+    const oneLine = PNG.sync.read(plain), severalLines = PNG.sync.read(wrapped), blankLine = PNG.sync.read(multiline)
+    expect(severalLines.height).toBeGreaterThan(oneLine.height + 50)
+    expect(blankLine.height - oneLine.height).toBeGreaterThanOrEqual(104)
+    expect(countPixels(oneLine, [0, 161, 214, 255])).toBeGreaterThan(100)
+  })
+  it.each([2, 3, 4, 5, 6, 7, 8, 9])('uses square top-aligned cells for %i photos', async count => {
+    const images = Array.from({ length: count }, (_, index) => ({ ...artwork, url: `${artwork.url.slice(0, 60)}${' '.repeat(index)}${artwork.url.slice(60)}` }))
+    const tree = await layout({ ...simple, type: 'dynamic', images })
+    const cells = find(tree, 'grid-image'), columns = count === 2 || count === 4 ? 2 : 3
+    expect(cells).toHaveLength(count)
+    expect(find(tree, 'images-grid')[0].props.style.gap).toBe(12)
+    for (const cell of cells) expect(cell.props.style).toMatchObject({ width: (994 - (columns - 1) * 12) / columns, height: (994 - (columns - 1) * 12) / columns, borderRadius: 10, objectFit: 'cover', objectPosition: 'top' })
+  })
+  it('renders the repost header separately and uses original Material paths in an unboxed action bar', async () => {
+    const stats = [{ label: '点赞', value: 3 }, { label: '转发', value: 1 }, { label: '评论', value: 2 }]
+    const tree = await layout({ ...primaryCards[2], stats })
+    expect(find(tree, 'orig-card')[0].props.style).toMatchObject({ borderRadius: 18, border: '2px solid rgba(0, 0, 0, 0.08)' })
+    expect(find(tree, 'orig-header')[0].props.style.padding).toBe(16)
+    expect(find(tree, 'orig-content')[0].props.style.padding).toBe(16)
+    const bar = find(tree, 'action-bar')[0]
+    expect(bar.props.style).toMatchObject({ gap: 48, paddingTop: 20, marginTop: 20, borderTop: '1px solid rgba(0, 0, 0, 0.08)' })
+    expect(bar.props.style.backgroundColor).toBeUndefined()
+    expect(find(bar, 'stat-value').map(words)).toEqual(['1', '2', '3'])
+    expect(find(bar, 'stat-icon-转发')[0].props.src).toBe(iconUri('share', '#5A5F66'))
+    expect(find(bar, 'stat-icon-评论')[0].props.style.width).toBe(32)
+  })
+  it('orders video, live, season and external content using each type contract', async () => {
+    const video = await layout({ ...primaryCards[0], description: '-' })
+    expect(find(video, 'cover')[0].props.style).toMatchObject({ width: 994, height: 559, borderRadius: 18 })
+    expect((find(video, 'content')[0].props.children as Element[]).map(node => node.props['data-layout'])).toEqual(['author-header', 'title', 'stats'])
+    const live = await layout({ ...primaryCards[4], id: '123' })
+    expect(words(find(live, 'live-status')[0])).toBe('LIVE')
+    expect(words(find(live, 'pub-time')[0])).toBe('直播间: 123')
+    expect(words(find(await layout({ ...primaryCards[4], liveStatus: 0 }), 'live-status')[0])).toBe('OFFLINE')
+    const season = await layout({ ...primaryCards[1], statusText: '连载中 · 更新至第3集' })
+    expect(find(season, 'bangumi-cover')[0].props.style).toMatchObject({ width: 330, height: 440 })
+    expect(find(season, 'status-line')[0].props.style.fontSize).toBe(22)
+    const external = await layout({ ...primaryCards[6], cover: { ...artwork, width: 600, height: 2000 } })
+    expect(find(external, 'cover')[0].props.style.height).toBe(1350)
+    expect(words(find(external, 'cover-badge')[0])).toBe('抖音')
+    const images = Array.from({ length: 7 }, (_, index) => ({ ...artwork, url: `${artwork.url.slice(0, 60)}${' '.repeat(index)}${artwork.url.slice(60)}` }))
+    const album = await layout({ ...simple, type: 'xhs_note', images })
+    expect(find(album, 'grid-image')).toHaveLength(4)
+    expect(words(find(album, 'note-more')[0])).toBe('+3')
+    expect(words(find(await layout({ ...simple, type: 'xhs_note', images: [...images, ...images] }), 'note-more')[0])).toBe('+10')
+    const rated = await layout({ ...primaryCards[1], stats: [{ label: '评分', value: 9.7 }] })
+    expect(words(find(rated, 'stat-value')[0])).toBe('9.7')
+  })
+  it('renders Live Photo and GIF badges while keeping the full static preview visible', async () => {
+    const motion: CardData = { ...simple, type: 'dynamic', images: [artwork], media: [{ type: 'live_photo', url: 'https://example.test/live.mp4', poster: artwork.url }] }
+    expect(words(find(await layout(motion), 'image-type-badge')[0])).toBe('动图')
+    const gif = 'data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///ywAAAAAAQABAAACAkQBADs='
+    const gifCard: CardData = { ...simple, type: 'dynamic', images: [{ url: gif }] }
+    expect(words(find(await layout(gifCard), 'image-type-badge')[0])).toBe('动图')
+    const png = PNG.sync.read(await renderer.render(gifCard))
+    expect(countPixels(png, [255, 0, 0, 255])).toBeGreaterThan(100_000)
+  })
+})
 
 function webpPixels(fixture: typeof webpFixtures[number]): Buffer {
   return Buffer.from(Array.from({ length: fixture.width * fixture.height }, () => fixture.rgba).flat())
@@ -61,7 +218,7 @@ describe('raster input', () => {
       expect(request).toHaveBeenCalledTimes(1)
       expect(request).toHaveBeenCalledWith(remoteUrl, expect.objectContaining({
         maxBytes: 8 * 1024 * 1024,
-        headers: { Accept: 'image/png,image/jpeg,image/webp' },
+        headers: { Accept: 'image/png,image/jpeg,image/webp,image/gif' },
       }))
     } else {
       expect(request).not.toHaveBeenCalled()
@@ -165,7 +322,7 @@ describe('bundled fonts and card output', () => {
       const card = { ...simple, title: bold ? glyph : '', description: bold ? '' : glyph }
       const png = PNG.sync.read(await renderer.render(card))
       const mask = []
-      for (let y = 107; y < png.height - 100; y++) {
+      for (let y = 140; y < png.height - 35; y++) {
         for (let x = 53; x < 110; x++) {
           const i = 4 * (y * png.width + x)
           if (png.data[i] < 95) mask.push(`${x},${y}`)

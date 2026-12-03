@@ -4,7 +4,7 @@ import { decodeWebpToPng } from './webp.js'
 
 export interface ResolvedImage {
   dataUri: string
-  mime: 'image/png' | 'image/jpeg'
+  mime: 'image/png' | 'image/jpeg' | 'image/gif'
   width: number
   height: number
 }
@@ -27,15 +27,15 @@ const DEFAULT_CACHE_LIMIT = 128
 const DEFAULT_CACHE_TTL_MS = 10 * 60 * 1000
 const DEFAULT_TIMEOUT_MS = 8_000
 
-const ALLOWED_DATA_MIME = new Set(['image/png', 'image/jpeg', 'image/webp'])
+const ALLOWED_DATA_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
 export function inspectRasterImage(
   buffer: Buffer,
   limits: { maxBytes: number; maxDimension: number; maxPixels: number },
-): { mime: 'image/png' | 'image/jpeg' | 'image/webp'; width: number; height: number } | null {
+): { mime: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; width: number; height: number } | null {
   if (buffer.length < 12 || buffer.length > limits.maxBytes) return null
 
-  const parsed = parsePng(buffer) ?? parseJpeg(buffer) ?? parseWebp(buffer)
+  const parsed = parsePng(buffer) ?? parseJpeg(buffer) ?? parseWebp(buffer) ?? parseGif(buffer)
   if (!parsed) return null
   if (parsed.width <= 0 || parsed.height <= 0) return null
   if (parsed.width > limits.maxDimension || parsed.height > limits.maxDimension) return null
@@ -61,6 +61,11 @@ function parsePng(buf: Buffer): { mime: 'image/png'; width: number; height: numb
   const width = buf.readUInt32BE(16)
   const height = buf.readUInt32BE(20)
   return { mime: 'image/png', width, height }
+}
+
+function parseGif(buffer: Buffer): { mime: 'image/gif'; width: number; height: number } | null {
+  if (buffer.length < 14 || !/^GIF8[79]a$/.test(buffer.toString('ascii', 0, 6)) || buffer.at(-1) !== 0x3b) return null
+  return { mime: 'image/gif', width: buffer.readUInt16LE(6), height: buffer.readUInt16LE(8) }
 }
 
 function parseJpeg(buf: Buffer): { mime: 'image/jpeg'; width: number; height: number } | null {
@@ -256,7 +261,7 @@ export class ImageLoader {
         timeoutMs: this.timeoutMs,
         maxBytes: this.limits.maxBytes,
         headers: {
-          Accept: 'image/png,image/jpeg,image/webp',
+          Accept: 'image/png,image/jpeg,image/webp,image/gif',
         },
       })
       if (response.status < 200 || response.status >= 300) {
@@ -287,5 +292,6 @@ export function cardPictureUrls(card: CardData): string[] {
 }
 
 export function collectCardImageUrls(card: CardData): string[] {
-  return [card, card.original].flatMap(data => data ? [data.author?.avatar ?? '', ...cardPictureUrls(data)] : [])
+  return [card.author?.avatar ?? '', card.author?.pendant ?? '', card.author?.decorationCard ?? '', ...cardPictureUrls(card),
+    ...(card.original ? collectCardImageUrls(card.original) : [])]
 }

@@ -20,7 +20,19 @@ export interface CardData {
   url: string
   title: string
   description?: string
-  author?: { name: string; avatar?: string; verified?: boolean; label?: string }
+  author?: {
+    name: string
+    avatar?: string
+    verified?: boolean
+    label?: string
+    verifyType?: 0 | 1
+    level?: number
+    pendant?: string
+    decorationCard?: string
+    fanNumber?: string
+    fanColor?: string
+    vipLabel?: string
+  }
   cover?: CardImage
   images?: CardImage[]
   stats?: { label: string; value: number | string }[]
@@ -32,6 +44,7 @@ export interface CardData {
   media?: { type: 'video' | 'image' | 'live_photo'; url: string; poster?: string }[]
   seasonId?: string
   liveStatus?: number
+  statusText?: string
 }
 
 export interface HttpOptions {

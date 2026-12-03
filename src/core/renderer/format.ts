@@ -53,7 +53,8 @@ export function truncateText(text: string | undefined, maxChars: number): string
 export function formatText(card: CardData): string {
   const badge = resolveTypeBadge(card)
   const lines: string[] = []
-  const headerTitle = card.title?.trim() || card.author?.name || card.id || '内容预览'
+  const dynamic = card.type === 'dynamic' || card.type === 'opus'
+  const headerTitle = card.title?.trim() || (dynamic ? card.description?.trim().split('\n')[0] || '动态' : card.author?.name || card.id || '内容预览')
   lines.push(`[${badge.label}] ${headerTitle}`)
 
   if (card.author?.name) {

@@ -43,6 +43,29 @@ function dynamic(id: string, ts = 100, pinned = false) {
 const season = { season_id: 56, season_title: '番剧', evaluate: '简介', cover, stat: { views: 2 }, episodes: [{ id: 78, long_title: '第一话', pub_time: 100, duration: 60000 }] }
 
 describe('content API', () => {
+  it('keeps plain dynamic and repost titles empty instead of duplicating the first line', async () => {
+    const post = dynamic('123'), original = dynamic('122')
+    const { client } = fixture({ [paths.detail]: () => ok({ item: { ...post, orig: original,
+      modules: { ...post.modules, module_dynamic: { desc: { text: '#原神# #妮露#\n#生日快乐#' } } },
+    } }) })
+    expect(await client.resolve(link('dynamic', '123'))).toMatchObject({ title: '', description: '#原神# #妮露#\n#生日快乐#', original: { title: '', description: 'post 122' } })
+  })
+  it.each(['opus', 'archive', 'article', 'common'])('preserves the independent %s title on the dynamic and its original', async major => {
+    const post = dynamic('123'), original = dynamic('122')
+    const modules = { ...post.modules, module_dynamic: { desc: { text: '正文' }, major: { [major]: { title: '独立标题' } } } }
+    const { client } = fixture({ [paths.detail]: () => ok({ item: { ...post, modules, orig: { ...original, modules } } }) })
+    expect(await client.resolve(link('dynamic', '123'))).toMatchObject({ title: '独立标题', original: { title: '独立标题' } })
+  })
+  it.each([0, 1, -1])('maps verification type %i, level, pendant, decoration and VIP without changing legacy fields', async type => {
+    const post = dynamic('123')
+    const richOwner = { ...owner, official_verify: { type, desc: '说明' }, level_info: { current_level: 6 },
+      pendant: { image: '//i0.hdslb.com/frame.png' }, decorate: { card_url: '//i0.hdslb.com/decoration.png', fan: { num_str: '00123', color: '#123456' } },
+      vip: { status: 1, label: { text: '年度大会员' } } }
+    const { client } = fixture({ [paths.detail]: () => ok({ item: { ...post, modules: { ...post.modules, module_author: richOwner } } }) })
+    expect((await client.resolve(link('dynamic', '123'))).author).toMatchObject({ name: '作者', verified: type >= 0,
+      verifyType: type >= 0 ? type : undefined, level: 6, pendant: 'https://i0.hdslb.com/frame.png',
+      decorationCard: 'https://i0.hdslb.com/decoration.png', fanNumber: '00123', fanColor: '#123456', vipLabel: '年度大会员', label: '说明' })
+  })
   it.each([['av15', 'aid', '15'], ['BV1ab411c7de', 'bvid', 'BV1ab411c7de']])('maps video %s and credential scope', async (id, param, expected) => {
     const { client, calls, signal } = fixture({ [paths.view]: () => ok({ title: '视频', desc: '简介', pic: cover, dimension: { width: 1920, height: 1080 }, owner, duration: 83, pubdate: 500, stat: { view: 75, like: 3 } }) })
     const card = await client.resolve(link('video', id))

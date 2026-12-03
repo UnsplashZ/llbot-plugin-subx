@@ -60,9 +60,18 @@ function gallery(pics: CardImage[]): Pick<CardData, 'images' | 'media'> {
 }
 function author(value: unknown): CardData['author'] {
   const row = object(value), name = text(row.name, row.uname, row.author_name, row.nickname)
-  const verify = object(row.official ?? row.official_verify ?? row.officialVerify)
+  const verify = object(row.official_verify ?? row.officialVerify ?? row.official)
   const type = num(verify.type)
-  return name ? { name, avatar: url(row.face ?? row.avatar), verified: type === undefined ? undefined : type >= 0, label: text(verify.title, verify.desc) } : undefined
+  const decoration = object(row.decorate ?? row.decorate_card ?? row.decorateCard), fan = object(decoration.fan)
+  const vip = object(row.vip), vipLabel = object(vip.label)
+  return name ? {
+    name, avatar: url(row.face ?? row.avatar), verified: type === undefined ? undefined : type >= 0, label: text(verify.title, verify.desc),
+    verifyType: type === 0 || type === 1 ? type : undefined,
+    level: num(row.level ?? object(row.level_info).current_level),
+    pendant: url(typeof row.pendant === 'string' ? row.pendant : object(row.pendant).image),
+    decorationCard: url(decoration.card_url ?? decoration.image), fanNumber: text(fan.num_str), fanColor: text(fan.color),
+    vipLabel: text(vipLabel.text) ?? (num(vip.status) === 1 ? '大会员' : undefined),
+  } : undefined
 }
 function stats(values: Row): CardData['stats'] {
   return Object.entries(values).flatMap(([label, value]) => typeof value === 'number' || typeof value === 'string' ? [{ label, value }] : [])
@@ -108,7 +117,7 @@ function dynamicCard(link: CardLink, row: Row): CardData {
   const clip = url(archive.play_url ?? archive.video_url)
   if (clip) media.push({ type: 'video', url: clip, poster: url(archive.cover) })
   const counts = object(modules.module_stat)
-  const result: CardData = { ...link, title: text(opus.title, archive.title, article.title, common.title, description?.split('\n')[0]) ?? (row.orig ? '转发动态' : '动态'),
+  const result: CardData = { ...link, title: text(opus.title, archive.title, article.title, common.title) ?? '',
     description, cover: image(archive.cover ?? common.cover) ?? pics[0], images: pics, media, author: author(owner), publishedAt: num(owner.pub_ts),
     stats: stats({ 点赞: object(counts.like).count, 评论: object(counts.comment).count, 转发: object(counts.forward).count }) }
   const original = object(row.orig)
@@ -121,7 +130,7 @@ function dynamicCard(link: CardLink, row: Row): CardData {
 function liveCard(link: CardLink, room: Row, owner: Row): CardData {
   return { ...link, title: text(room.title) ?? '直播间', description: plain(room.description) ?? text(room.area_name),
     author: author(owner), cover: image(text(room.user_cover, room.cover, room.keyframe, room.background)), liveStatus: num(room.live_status ?? room.liveStatus),
-    stats: stats({ 人气: room.online, 关注: room.attention }), publishedAt: startTime(room) }
+    stats: stats({ 人气: room.online, 分区: [text(room.parent_area_name), text(room.area_name)].filter(Boolean).join(' · ') || undefined }), publishedAt: startTime(room) }
 }
 function startTime(room: Row): number | undefined {
   const raw = room.live_time ?? room.live_start_time
@@ -133,12 +142,14 @@ function startTime(room: Row): number | undefined {
 }
 function seasonCard(link: CardLink, season: Row, episode?: Row, includeItems = true): CardData {
   const counts = object(season.stat), seasonId = identifier(season.season_id)
+  const publish = object(season.publish), latest = object(season.new_ep)
   const seriesTitle = text(season.season_title, season.title) ?? invalid()
   const part = episode && text(episode.long_title, episode.share_copy, episode.title)
   return { ...link, seasonId, title: part ? `${seriesTitle} · ${part}` : seriesTitle, description: text(season.evaluate, season.subtitle),
     cover: image(episode?.cover ?? season.cover, episode?.dimension), author: author(season.up_info), publishedAt: num(episode?.pub_time),
     duration: num(episode?.duration) === undefined ? undefined : Number(episode?.duration) / 1000, items: includeItems ? items(season.episodes) : undefined,
-    stats: stats({ 播放: counts.views, 追番: counts.follow, 弹幕: counts.danmakus, 点赞: counts.likes }) }
+    statusText: [text(publish.release_date_show), num(publish.is_finish) === 1 ? '已完结' : '连载中', text(latest.desc)].filter(Boolean).join(' · '),
+    stats: stats({ 播放: counts.views, 追番: counts.follow, 弹幕: counts.danmakus, 评分: object(season.rating).score }) }
 }
 function published(ep: Row, now: number): boolean {
   const when = num(ep.pub_time), explicit = ep.is_published
@@ -242,7 +253,7 @@ export class BiliClient {
       case 'user': {
         const profile = await this.profile(id), relation = await this.get('/x/relation/stat', { vmid: id })
         return { ...base, type, title: text(profile.name) ?? invalid(), author: author(profile), description: text(profile.sign),
-          cover: image(profile.top_photo), stats: stats({ 粉丝: relation.follower, 关注: relation.following }), liveStatus: num(object(profile.live_room).liveStatus) }
+          cover: image(profile.top_photo), stats: stats({ 粉丝: relation.follower, 关注: relation.following, 获赞: profile.likes }), liveStatus: num(object(profile.live_room).liveStatus) }
       }
       case 'favorite_list': {
         const data = await this.get('/x/v3/fav/resource/list', { media_id: id, pn: '1', ps: '20', platform: 'web' })

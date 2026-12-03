@@ -51,7 +51,7 @@ function landscape(width: number, height: number, variant = 0) {
   return { width, height, url: `data:image/png;base64,${PNG.sync.write(png).toString('base64')}` }
 }
 const wide = landscape(384, 216), tall = landscape(160, 256, 2), square = landscape(128, 128, 4)
-const author = { name: '林间观察员', avatar: square.url, verified: true, label: '自然摄影师' }
+const author = { name: '林间观察员', avatar: square.url, verified: true, verifyType: 0 as const, level: 6, label: '自然摄影师' }
 const items = [{ id: '1001', title: '晨光抵达山脊', description: '关注山野影像更新' }, { id: '1002', title: '海岸线手记', description: '潮间带的四季记录' }]
 function fixture(type: CardType, title: string, data: Partial<CardData> = {}): CardData {
   return { type, id: `${type}-123`, title, url: `https://example.test/${type}/123`, ...data }
@@ -60,13 +60,23 @@ const stats = [{ label: '播放', value: 128430 }, { label: '点赞', value: 329
 export const primaryCards = [
   fixture('video', '在山脊上等第一束光', { cover: wide, author, stats, description: '凌晨五点，云海从谷底升起。', duration: 318, publishedAt: 1750000000 }),
   fixture('bangumi', '山海之间 · 雾中的来信', { cover: tall, description: '一个关于山间邮局的夏日故事。', items, stats: [{ label: '追番', value: 42810 }] }),
-  fixture('dynamic', '今天的山路开满了花', { author, images: [wide, square, tall], original: fixture('opus', '溪谷的清晨', { author: { name: '山野记录' }, description: '鸟鸣穿过薄雾。', images: [wide] }), stats: [{ label: '转发', value: 34 }] }),
+  fixture('dynamic', '', { description: '#原神# #妮露#\n#生日快乐# 今天的山路开满了花。', author, images: [wide, square, tall], original: fixture('opus', '溪谷的清晨', { author: { name: '山野记录', avatar: square.url, verifyType: 1 }, description: '鸟鸣穿过薄雾。', images: [wide] }), stats: [{ label: '转发', value: 34 }, { label: '评论', value: 128 }, { label: '点赞', value: 960 }] }),
   fixture('article', '从山顶到海岸的光线笔记', { cover: wide, author, description: '记录一天里光线的方向，以及颜色随海拔变化的瞬间。' }),
   fixture('live', '一起看山谷日落', { liveStatus: 1, cover: wide, author, stats: [{ label: '人气', value: 87654 }] }),
-  fixture('user', author.name, { author, description: '拍山，也拍海。', stats: [{ label: '粉丝', value: 34000 }, { label: '作品', value: 37 }] }),
+  fixture('user', author.name, { author: { ...author, vipLabel: '年度大会员' }, description: '拍山，也拍海。', stats: [{ label: '粉丝', value: 34000 }, { label: '关注', value: 37 }, { label: '获赞', value: 87500 }] }),
   fixture('douyin', '三十秒看见云海', { author, media: [{ type: 'video', url: 'https://example.test/movie.mp4', poster: tall.url }], duration: 30, stats }),
   fixture('xiaohongshu', '周末徒步路线手记', { cover: tall, author, description: '沿旧驿道上山，看一场完整的日出。', stats: [{ label: '收藏', value: 1280 }] }),
   fixture('subscriptionList', '本群订阅', { url: '', items }),
 ]
 const tails = { favorite_list: '我的山野收藏', audio: '雨落山窗', audio_list: '山林声音选集', topic: '山中日常', channel_series: '沿海旅行合集', article_list: '步道文集', note: '日出观测笔记', cheese_video: '自然摄影课堂' } as const
 export const longTailCards = Object.entries(tails).map(([type, title]) => fixture(type as keyof typeof tails, title, { author, cover: wide, description: '本期记录沿途的光影变化。', items, stats }))
+
+export const visualCases = [
+  { name: 'dynamic-single-portrait', card: fixture('dynamic', '', { author, description: '#生日快乐#\n单图完整展示', images: [tall] }) },
+  { name: 'dynamic-long', card: fixture('dynamic', '', { author, images: [landscape(180, 540)], description: '长图预览' }) },
+  ...[2, 4, 9].map(count => ({ name: `dynamic-grid-${count}`, card: fixture('dynamic', '', { author,
+    description: `${count} 张图片`, images: Array.from({ length: count }, (_, index) => landscape(120, 180, index)) }) })),
+  { name: 'external-album', card: fixture('xhs_note', '山间笔记', { author, description: '沿着山路慢慢走。',
+    images: Array.from({ length: 7 }, (_, index) => landscape(120, 180, index)) }) },
+  { name: 'framed-author', card: fixture('dynamic', '', { author: { ...author, pendant: square.url, decorationCard: wide.url, fanNumber: '00123', fanColor: '#CC6633' }, description: '头像框与装扮卡' }) },
+]
