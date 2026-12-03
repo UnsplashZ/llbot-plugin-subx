@@ -2,11 +2,33 @@
   "name": "llbot-plugin-subx",
   "version": "0.1.0",
   "description": "SubX link previews and Bilibili subscriptions for LuckyLillia Bot",
+  "author": "UnsplashZ",
+  "license": "MIT",
+  "homepage": "https://github.com/UnsplashZ/llbot-plugin-subx#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/UnsplashZ/llbot-plugin-subx.git"
+  },
+  "bugs": {
+    "url": "https://github.com/UnsplashZ/llbot-plugin-subx/issues"
+  },
+  "keywords": [
+    "luckylillia-plugin",
+    "llbot",
+    "bilibili",
+    "douyin",
+    "xiaohongshu",
+    "subx"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "exports": { ".": { "types": "./lib/index.d.ts", "default": "./lib/index.js" }, "./package.json": "./package.json" },
-  "files": ["lib", "assets", "README.md"],
+  "files": ["lib", "assets", "README.md", "LICENSE"],
   "engines": { "node": ">=22.15" },
   "scripts": {
     "build": "tsc -p tsconfig.json",
