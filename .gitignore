@@ -1,0 +1,7 @@
+node_modules/
+.npm-cache/
+lib/
+dist/
+test/output/
+*.log
+.DS_Store
