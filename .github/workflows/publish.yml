@@ -19,7 +19,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
           cache: 'npm'
 
       - name: Install dependencies
@@ -37,11 +36,13 @@ jobs:
           TARBALL=$(npm pack --silent | tail -n 1)
           echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
 
+      - name: Upgrade npm for Trusted Publishing
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: npm install -g npm@latest
+
       - name: Publish to npm
-        if: startsWith(github.ref, 'refs/tags/v') && env.NODE_AUTH_TOKEN != ''
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: npm publish --provenance --access public
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
