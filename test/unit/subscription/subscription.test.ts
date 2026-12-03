@@ -75,6 +75,22 @@ describe('subscriptions', () => {
     expect(restarted.send.mock.calls[0][0]).toEqual(secondTarget)
   })
 
+  it('deduplicates an archive recovered after its dynamic announcement was delivered', async () => {
+    const store = new SubscriptionStore(await storage())
+    await store.add(target, source, { events: [], cursors: { dynamic: '1', video: 'BVold' } })
+    const announcement = { ...event('2'), key: 'video:BVnew' }
+    const archive = { ...announcement, card: { ...announcement.card, type: 'video' as const, id: 'BVnew' } }
+    const provider = { userFeed: vi.fn()
+      .mockResolvedValueOnce({ events: [announcement], cursors: { dynamic: '2', video: 'BVold' } })
+      .mockResolvedValueOnce({ events: [archive], cursors: { dynamic: '2', video: 'BVnew' } }), bangumiFeed: vi.fn() }
+    const active = scheduler(store, provider)
+    await active.runner.tick()
+    expect((await store.list())[0].cursors).toEqual({ dynamic: '2', video: 'BVold' })
+    await active.runner.tick()
+    expect(active.send).toHaveBeenCalledTimes(1)
+    expect((await store.list())[0].cursors).toEqual({ dynamic: '2', video: 'BVnew' })
+  })
+
   it('never advances watermarks on failed API calls and backs off risk control', async () => {
     const store = new SubscriptionStore(await storage())
     await store.add(target, source, feed('1'))

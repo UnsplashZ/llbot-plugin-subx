@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { HttpClient, HttpOptions, LinkDescriptor } from '../../../src/types.js'
 import { BiliApiError, BiliClient } from '../../../src/core/bilibili/client.js'
 
 const paths = {
+  spi: '/x/frontend/finger/spi', card: '/x/web-interface/card', oldRoom: '/room/v1/Room/getRoomInfoOld',
   nav: '/x/web-interface/nav', view: '/x/web-interface/view', season: '/pgc/view/web/season', review: '/pgc/review/user',
   detail: '/x/polymer/web-dynamic/v1/detail', dynamics: '/x/polymer/web-dynamic/v1/feed/space', article: '/x/article/viewinfo',
   profile: '/x/space/wbi/acc/info', followers: '/x/relation/stat', videos: '/x/space/wbi/arc/search',
@@ -20,10 +21,12 @@ interface Reply { status?: number; body: string }
 type Route = (url: URL) => unknown
 function fixture(routes: Record<string, Route>, cookie: string | null = 'SESSDATA=test-value') {
   const calls: { url: URL; options?: HttpOptions }[] = [], signal = new AbortController().signal
+  const requests: typeof calls = []
   const http: HttpClient = {
     async request(address, options) {
       const url = new URL(address)
-      calls.push({ url, options })
+      requests.push({ url, options })
+      if (url.pathname !== paths.spi || routes[paths.spi]) calls.push({ url, options })
       const reply = (routes[url.pathname] ?? (url.pathname === paths.nav ? () => nav : undefined))?.(url)
       if (reply === undefined) throw new Error(`Unconfigured mock: ${url.pathname}`)
       const raw = reply as Reply
@@ -31,7 +34,7 @@ function fixture(routes: Record<string, Route>, cookie: string | null = 'SESSDAT
     },
     async json() { throw new Error('Unexpected JSON call') }, async text() { throw new Error('Unexpected text call') },
   }
-  return { client: new BiliClient(http, { get: async () => ({ cookie, refreshToken: null }) }, signal), calls, signal }
+  return { client: new BiliClient(http, { get: async () => ({ cookie, refreshToken: null }) }, signal), calls, requests, signal }
 }
 function link(type: LinkDescriptor['type'], id: string, meta: LinkDescriptor['meta'] = {}): LinkDescriptor {
   return { type, id, key: `${type}:${id}`, url: `https://www.bilibili.com/${type}/${id}`, meta }
@@ -41,6 +44,56 @@ function dynamic(id: string, ts = 100, pinned = false) {
     module_dynamic: { desc: { text: `post ${id}` } }, module_stat: { like: { count: 7 } } } }
 }
 const season = { season_id: 56, season_title: '番剧', evaluate: '简介', cover, stat: { views: 2 }, episodes: [{ id: 78, long_title: '第一话', pub_time: 100, duration: 60000 }] }
+
+describe('Bilibili fingerprints', () => {
+  it('deduplicates concurrent SPI requests, caches for six hours and passes the cookie to WBI', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    try {
+      const { client, calls } = fixture({
+        [paths.spi]: () => ok({ b_3: 'finger-three', b_4: 'finger-four' }),
+        [paths.profile]: () => ok({ ...owner }), [paths.followers]: () => ok({ follower: 1 }),
+      }, null)
+      await Promise.all([client.resolve(link('user', '7')), client.resolve(link('user', '8'))])
+      expect(calls.filter(call => call.url.pathname === paths.spi)).toHaveLength(1)
+      expect(calls.filter(call => call.url.pathname !== paths.spi).every(call => call.options?.headers?.Cookie === 'buvid3=finger-three; buvid4=finger-four')).toBe(true)
+      expect(calls.find(call => call.url.pathname === paths.nav)?.options?.headers?.Cookie).toContain('buvid4=finger-four')
+      clock.mockReturnValue(6 * 3600_000 + 1001)
+      await client.resolve(link('user', '7'))
+      expect(calls.filter(call => call.url.pathname === paths.spi)).toHaveLength(2)
+    } finally { clock.mockRestore() }
+  })
+  it('keeps configured fingerprints without requesting SPI', async () => {
+    const cookie = 'SESSDATA=session; buvid3=existing; buvid4=original'
+    const { client, requests } = fixture({ [paths.view]: () => ok({ title: 'video' }) }, cookie)
+    await client.resolve(link('video', 'av1'))
+    expect(requests).toHaveLength(1)
+    expect(requests[0].options?.headers?.Cookie).toBe(cookie)
+  })
+  it.each([
+    undefined,
+    () => ({ status: 503, body: '' }),
+    () => ({ status: 201, body: JSON.stringify(ok({ b_3: 'three', b_4: 'four' })) }),
+    () => ({ body: 'not JSON' }),
+    () => ({ code: -352 }),
+    () => ok({ b_3: 'only-three' }),
+    () => ok({ b_3: 'unsafe;cookie', b_4: 'four' }),
+  ])('silently retains the original cookie when SPI fails: %s', async reply => {
+    const { client, requests } = fixture({ ...(reply ? { [paths.spi]: reply } : {}), [paths.view]: () => ok({ title: 'video' }) })
+    await client.resolve(link('video', 'av1'))
+    await client.resolve(link('video', 'av2'))
+    expect(requests.filter(call => call.url.pathname === paths.spi)).toHaveLength(1)
+    expect(requests.filter(call => call.url.pathname === paths.view).every(call => call.options?.headers?.Cookie === 'SESSDATA=test-value')).toBe(true)
+  })
+  it.each([true, false])('checks login using the current nav response: %s', async isLogin => {
+    const { client } = fixture({ [paths.nav]: () => ({ code: isLogin ? 0 : -101, data: { isLogin } }) })
+    expect(await client.isLoggedIn()).toBe(isLogin)
+  })
+  it('appends a generated fingerprint without changing login cookies', async () => {
+    const { client, calls } = fixture({ [paths.spi]: () => ok({ b_3: 'three', b_4: 'four' }), [paths.view]: () => ok({ title: 'video' }) })
+    await client.resolve(link('video', 'av1'))
+    expect(calls.at(-1)?.options?.headers?.Cookie).toBe('SESSDATA=test-value; buvid3=three; buvid4=four')
+  })
+})
 
 describe('content API', () => {
   it('keeps plain dynamic and repost titles empty instead of duplicating the first line', async () => {
@@ -115,6 +168,23 @@ describe('content API', () => {
     expect(calls[2].url.searchParams.get('vmid')).toBe('9223372036854775807')
     expect(calls.every(call => call.options?.headers?.Cookie === undefined)).toBe(true)
   })
+  it.each([-352, -412, -403])('falls back from profile risk %i to the anonymous card endpoint', async code => {
+    const { client, calls } = fixture({
+      [paths.profile]: () => ({ code }),
+      [paths.card]: () => ok({ card: { ...owner, sign: '个签', attention: 7, level_info: { current_level: 6 },
+        vip: { status: 1 }, pendant: { image: cover }, space: { l_img: cover } }, follower: 98, like_num: 101 }),
+    }, null)
+    expect(await client.resolve(link('user', '7'))).toMatchObject({ title: '作者', description: '个签', cover: { url: cover },
+      author: { name: '作者', avatar: face, level: 6, verified: true, vipLabel: '大会员', pendant: cover },
+      stats: [{ label: '粉丝', value: 98 }, { label: '关注', value: 7 }, { label: '获赞', value: 101 }] })
+    expect(Object.fromEntries(calls.at(-1)!.url.searchParams)).toEqual({ mid: '7', photo: 'true' })
+    expect(calls.some(call => call.url.pathname === paths.followers)).toBe(false)
+  })
+  it('does not fall back for missing users', async () => {
+    const { client, calls } = fixture({ [paths.profile]: () => ({ code: -404 }) }, null)
+    await expect(client.resolve(link('user', '7'))).rejects.toMatchObject({ code: -404 })
+    expect(calls.some(call => call.url.pathname === paths.card)).toBe(false)
+  })
 })
 
 describe('long-tail dispatch', () => {
@@ -144,17 +214,77 @@ describe('long-tail dispatch', () => {
   })
 })
 
-function feedFixture(overrides: Record<string, Route> = {}) {
+function feedFixture(overrides: Record<string, Route> = {}, cookie: string | null = 'SESSDATA=test-value') {
   return fixture({
     [paths.dynamics]: () => ok({ items: [], has_more: false }),
     [paths.videos]: () => ok({ list: { vlist: [] }, page: { count: 0 } }),
     [paths.profile]: () => ok({ name: '作者', live_room: null }),
     ...overrides,
-  })
+  }, cookie)
 }
 const video = (bvid: string, created: number) => ({ bvid, created, title: bvid, pic: cover, author: '作者', length: '03:25' })
 
 describe('subscriptions', () => {
+  it('gets live status after anonymous profile fallback and detects starts exactly once', async () => {
+    let online = false
+    const { client, calls } = feedFixture({
+      [paths.profile]: () => ({ code: -352 }),
+      [paths.card]: () => ok({ card: owner, follower: 1 }),
+      [paths.oldRoom]: () => ok({ liveStatus: online ? 1 : 0, roomid: 77 }),
+      [paths.room]: () => ok({ title: '开播', live_status: 1, live_time: 90, user_cover: cover }),
+    }, null)
+    const baseline = await client.userFeed('7', {})
+    expect(baseline.cursors.live).toBe('0')
+    online = true
+    const feed = await client.userFeed('7', baseline.cursors)
+    expect(feed.events).toHaveLength(1)
+    expect(feed.events[0].card).toMatchObject({ type: 'live', id: '77', title: '开播', publishedAt: 90, author: { name: '作者' } })
+    expect((await client.userFeed('7', feed.cursors)).events).toEqual([])
+    expect(calls.find(call => call.url.pathname === paths.oldRoom)?.url.searchParams.get('mid')).toBe('7')
+  })
+  it.each([-352, -412])('keeps dynamic video announcements when anonymous archives fail with %i', async code => {
+    let unavailable = true
+    const post = { ...dynamic('8', 110), type: 'DYNAMIC_TYPE_AV', modules: { ...dynamic('8').modules,
+      module_dynamic: { major: { archive: { bvid: 'BVnew', title: '投稿', cover } } } } }
+    const { client } = feedFixture({
+      [paths.videos]: () => unavailable ? { code } : ok({ list: { vlist: [video('BVnew', 110), video('BVold', 90)] } }),
+      [paths.dynamics]: () => ok({ items: [post], has_more: false }),
+    }, null)
+    const previous = Object.freeze({ dynamic: '7', video: 'BVold', videoTime: '90', videoIds: 'BVold', live: '0' })
+    const feed = await client.userFeed('7', previous)
+    expect(feed.cursors).toMatchObject({ dynamic: '8', video: 'BVold', videoTime: '90', videoIds: 'BVold', live: '0' })
+    expect(feed.events.map(event => event.key)).toEqual(['video:BVnew'])
+    expect((await client.userFeed('7', feed.cursors)).events).toEqual([])
+    unavailable = false
+    const recovered = await client.userFeed('7', feed.cursors)
+    expect(recovered.events.map(event => event.key)).toEqual(['video:BVnew'])
+    expect(recovered.cursors.video).toBe('BVnew')
+  })
+  it.each([paths.dynamics, paths.profile])('retains failed anonymous %s cursors while other streams advance', async path => {
+    const { client } = feedFixture({ [path]: () => ({ code: -352 }),
+      [paths.videos]: () => ok({ list: { vlist: [video('BVnew', 110)] } }),
+    }, null)
+    const feed = await client.userFeed('7', { dynamic: '7', video: 'BVold', videoTime: '90', live: '0', liveSession: '77:90', liveGeneration: '2' })
+    expect(feed.cursors.video).toBe('BVnew')
+    expect(feed.events.map(event => event.key)).toEqual(['video:BVnew'])
+    if (path === paths.dynamics) expect(feed.cursors.dynamic).toBe('7')
+    else expect(feed.cursors).toMatchObject({ live: '0', liveSession: '77:90', liveGeneration: '2' })
+  })
+  it('discards incomplete pages from a failed sub-feed before advancing others', async () => {
+    const { client } = feedFixture({
+      [paths.videos]: address => address.searchParams.get('pn') === '1'
+        ? ok({ list: { vlist: [video('BVpartial', 120)] }, page: { count: 31 } }) : { code: -412 },
+      [paths.dynamics]: () => ok({ items: [dynamic('8')], has_more: false }),
+    }, null)
+    const feed = await client.userFeed('7', { dynamic: '7', video: 'BVold', videoTime: '90', live: '0' })
+    expect(feed.cursors).toMatchObject({ dynamic: '8', video: 'BVold', videoTime: '90' })
+    expect(feed.events.map(event => event.key)).toEqual(['dynamic:8'])
+  })
+  it('rethrows Bilibili risk when all anonymous streams fail', async () => {
+    const { client } = feedFixture({ [paths.dynamics]: () => ({ code: -352 }), [paths.videos]: () => ({ code: -412 }),
+      [paths.profile]: () => ({ code: -352 }), [paths.card]: () => ({ code: -412 }) }, null)
+    await expect(client.userFeed('7', {})).rejects.toMatchObject({ name: 'BiliApiError', code: -412 })
+  })
   it('baselines first pages and online state without historical events', async () => {
     const { client, calls } = feedFixture({ [paths.dynamics]: () => ok({ items: [dynamic('1', 50, true), dynamic('9223372036854775890')], has_more: true, offset: 'next' }),
       [paths.videos]: () => ok({ list: { vlist: [video('BVfirst', 99)] }, page: { count: 1000 } }),

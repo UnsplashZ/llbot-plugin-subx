@@ -12,6 +12,7 @@ interface CommandDependencies {
   feed(kind: 'user' | 'bangumi', id: string): Promise<SubscriptionFeed>
   sendCard(session: Session, card: CardData): Promise<void>
   login(session: Session): Promise<void>
+  isLoggedIn(): Promise<boolean>
   signal: AbortSignal
 }
 
@@ -60,7 +61,11 @@ export function registerCommands(ctx: Context, config: Config, deps: CommandDepe
       await session.send(h.text(added ? `已订阅 ${source.label}（${source.id}）；从当前水位开始，不推送历史内容。` : '本群已经订阅该对象。'))
     })
     management(kind === 'user' ? '取消订阅 <uid:string>' : '取消订阅番剧 <season:string>', '取消本群的订阅', async (session, value) => {
-      const id = value.trim().replace(/^(?:ss)/, '')
+      const trimmed = value.trim()
+      const direct = kind === 'bangumi' ? trimmed.replace(/^ss/, '') : trimmed
+      const links = /^https?:\/\//i.test(trimmed) ? await deps.resolve(trimmed) : []
+      const link = links.find(item => item.type === (kind === 'user' ? 'user' : 'bangumi'))
+      const id = link?.id ?? direct
       if (!/^\d{1,20}$/.test(id)) throw new Error('请输入有效数字 ID。')
       const removed = await deps.store.remove(commandTarget(session, config), { kind, id })
       await session.send(h.text(removed ? '已取消订阅。' : '本群没有该订阅。'))
@@ -80,13 +85,27 @@ export function registerCommands(ctx: Context, config: Config, deps: CommandDepe
     if (!session.isDirect) return h.text('为保护账号安全，请私聊机器人使用 /登录B站。')
     await deps.login(session)
   })
+  ctx.command('subx状态', '查看 SubX 运行状态', { authority: 'everyone' }).alias('subx_status').action(async ({ session }) => {
+    if (!session.isDirect && (!session.channelId || !groupEnabled(config, session.channelId))) return
+    const platforms = [config.platforms.bilibili && 'B站', config.platforms.douyin && '抖音', config.platforms.xiaohongshu && '小红书'].filter(Boolean)
+    const subscriptions = session.isDirect ? '私聊不适用' : String((await deps.store.list({ botId: session.bot.sid, channelId: session.channelId! })).length)
+    const login = await deps.isLoggedIn().then(loggedIn => loggedIn ? '已登录' : '匿名', () => '暂时无法确认')
+    return h.text([
+      'SubX 状态',
+      `启用平台：${platforms.join('、') || '无'}`,
+      `B站账号：${login}`,
+      `本群订阅：${subscriptions}`,
+      `订阅轮询：${config.subscription.enabled ? '已启用' : '已关闭'} · ${config.subscription.checkIntervalSeconds} 秒`,
+    ].join('\n'))
+  })
   ctx.command('subx帮助', '显示 SubX 命令帮助').action(() => h.text([
     'SubX · 链接预览与订阅',
     '/订阅用户 <UID|空间链接>：动态、投稿、开播',
-    '/取消订阅 <UID>',
+    '/取消订阅 <UID|空间链接>',
     '/订阅番剧 <ss|md|ep|链接|短链>',
-    '/取消订阅番剧 <season_id>',
+    '/取消订阅番剧 <season_id|ss|番剧链接>',
     '/订阅列表',
+    '/subx状态：平台、登录与轮询状态',
     '/登录B站：仅宿主管理员私聊扫码',
     '群订阅管理遵循宿主权限与插件管理员名单。',
   ].join('\n')))

@@ -36,6 +36,8 @@
     "title": { "zh": "SubX 解析与订阅", "en": "SubX" },
     "description": "B站、抖音与小红书卡片预览，扫码登录与定时订阅推送",
     "category": "chat",
-    "service": { "required": ["bots", "commands", "http", "timer"], "optional": ["ffmpeg", "ai"] }
+    "icon": "sparkles",
+    "details": "README.md",
+    "service": { "required": ["bots", "commands", "http", "timer"] }
   }
 }

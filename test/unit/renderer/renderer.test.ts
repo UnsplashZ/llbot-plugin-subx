@@ -188,6 +188,20 @@ describe('Shanghai theme clock', () => {
   })
 })
 describe('raster input', () => {
+  it.each([
+    ['hdslb.com', 'https://www.bilibili.com/'], ['i0.hdslb.com', 'https://www.bilibili.com/'],
+    ['www.bilibili.com', 'https://www.bilibili.com/'],
+    ['sns-webpic.xhscdn.com', 'https://www.xiaohongshu.com/'], ['xiaohongshu.com', 'https://www.xiaohongshu.com/'],
+    ['p3.douyinpic.com', 'https://www.douyin.com/'], ['p3.byteimg.com', 'https://www.douyin.com/'],
+    ['p3.snssdk.com', 'https://www.douyin.com/'], ['www.douyin.com', 'https://www.douyin.com/'], ['www.iesdouyin.com', 'https://www.douyin.com/'],
+    ['example.test', undefined], ['fakehdslb.com', undefined], ['hdslb.com.example.test', undefined],
+  ])('sets only the platform Referer for %s', async (hostname, referer) => {
+    const request = vi.fn<HttpClient['request']>().mockResolvedValue({
+      url: `https://${hostname}/cover.png`, status: 200, headers: new Headers(), body: Buffer.from(artwork.url.split(',')[1], 'base64'),
+    })
+    expect(await new ImageLoader({ ...offlineHttp, request }).load(`https://${hostname}/cover.png`)).not.toBeNull()
+    expect(request.mock.calls[0][1]?.headers).toEqual({ Accept: 'image/png,image/jpeg,image/webp,image/gif', ...(referer ? { Referer: referer } : {}) })
+  })
   it('rejects malformed, truncated, mislabeled and SVG inputs locally', async () => {
     const request = vi.fn(offlineHttp.request)
     const loader = new ImageLoader({ ...offlineHttp, request })

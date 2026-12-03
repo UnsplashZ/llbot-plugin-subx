@@ -161,15 +161,51 @@ function published(ep: Row, now: number): boolean {
   return explicit === true || explicit === 1 || explicit === '1' || (when !== undefined && when > 0)
 }
 
+function riskControl(error: unknown): error is BiliApiError {
+  return error instanceof BiliApiError && (error.code === -352 || error.code === -412)
+}
+
 export class BiliClient {
   private readonly wbi: WbiClient
+  private fingerprint?: { cookie: string; expires: number }
+  private fingerprintPending?: Promise<string>
   constructor(private readonly http: HttpClient, private readonly credentials: Pick<CredentialStore, 'get'>, private readonly signal?: AbortSignal) {
     const wbiHttp: HttpClient = {
       request: (address, options) => http.request(address, options),
       text: (address, options) => http.text(address, options),
       json: async <T>(address: string, options?: HttpOptions) => await this.envelope(new URL(address), true, options?.headers?.Cookie) as T,
     }
-    this.wbi = new WbiClient(wbiHttp, async () => (await credentials.get()).cookie ?? '', signal)
+    this.wbi = new WbiClient(wbiHttp, () => this.effectiveCookie(), signal)
+  }
+
+  private async effectiveCookie(cookie?: string | null): Promise<string> {
+    const original = cookie ?? (await this.credentials.get()).cookie ?? ''
+    if (/(?:^|;\s*)buvid3=/.test(original)) return original
+    if (!this.fingerprint || this.fingerprint.expires <= Date.now()) {
+      const generated = await (this.fingerprintPending ??= this.loadFingerprint().finally(() => { this.fingerprintPending = undefined }))
+      return [original, generated].filter(Boolean).join('; ')
+    }
+    return [original, this.fingerprint.cookie].filter(Boolean).join('; ')
+  }
+
+  private async loadFingerprint(): Promise<string> {
+    let cookie = ''
+    try {
+      const response = await this.request(new URL(`https://${api}/x/frontend/finger/spi`))
+      if (response.status === 200) {
+        const envelope = object(JSON.parse(response.body.toString('utf8')))
+        const data = object(envelope.data)
+        const buvid3 = text(data.b_3), buvid4 = text(data.b_4)
+        if (envelope.code === 0 && buvid3 && buvid4 && !/[;\r\n]/.test(buvid3 + buvid4)) cookie = `buvid3=${buvid3}; buvid4=${buvid4}`
+      }
+    } catch { cookie = '' }
+    this.fingerprint = { cookie, expires: Date.now() + (cookie ? 6 * 3600_000 : 60_000) }
+    return cookie
+  }
+
+  async isLoggedIn(): Promise<boolean> {
+    const response = await this.envelope(new URL(`https://${api}/x/web-interface/nav`), true, await this.effectiveCookie())
+    return object(response.data).isLogin === true
   }
 
   private async request(address: URL, cookie?: string | null, followRedirects = false): Promise<HttpResult> {
@@ -203,10 +239,18 @@ export class BiliClient {
       if (error instanceof BiliApiError) throw error
       throw new BiliApiError(-1, 'Bilibili WBI signing failed')
     }) : new URLSearchParams(params).toString()
-    const envelope = await this.envelope(new URL(`https://${host}${path}?${query}`), false, (await this.credentials.get()).cookie)
+    const envelope = await this.envelope(new URL(`https://${host}${path}?${query}`), false, await this.effectiveCookie())
     return requiredObject(envelope.data ?? envelope.result)
   }
-  private profile(uid: string) { return this.get('/x/space/wbi/acc/info', { mid: uid }, api, true) }
+  private async profile(uid: string): Promise<Row> {
+    try { return await this.get('/x/space/wbi/acc/info', { mid: uid }, api, true) }
+    catch (error) {
+      if (!riskControl(error) && !(error instanceof BiliApiError && error.code === -403)) throw error
+      const data = await this.get('/x/web-interface/card', { mid: uid, photo: 'true' }).catch(() => { throw error })
+      const card = requiredObject(data.card)
+      return { ...card, top_photo: object(card.space).l_img, follower: data.follower, following: card.attention, likes: data.like_num }
+    }
+  }
   private season(params: Params) { return this.get('/pgc/view/web/season', params) }
 
   async resolve(link: LinkDescriptor): Promise<CardData> {
@@ -237,7 +281,7 @@ export class BiliClient {
         let description = text(data.summary) ?? plain(data.content)
         if (!description) {
           const address = new URL(`https://${www}/read/cv${identifier(id.replace(/^cv/, ''))}`)
-          const html = (await this.request(address, (await this.credentials.get()).cookie, true)).body.toString('utf8')
+          const html = (await this.request(address, await this.effectiveCookie(), true)).body.toString('utf8')
           const holder = html.match(/<(div|article)\b[^>]*(?:id="read-article-holder"|class="[^"\n]*(?:article-holder|opus-module-content)[^"\n]*")[^>]*>([\s\S]*?)<\/\1>/i)
           description = plain(holder?.[2]?.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '').replace(/<\/p>/gi, '\n'))?.slice(0, 2500)
         }
@@ -251,7 +295,8 @@ export class BiliClient {
         return liveCard({ ...base, type }, room, requiredObject(owner.info))
       }
       case 'user': {
-        const profile = await this.profile(id), relation = await this.get('/x/relation/stat', { vmid: id })
+        const profile = await this.profile(id)
+        const relation = 'follower' in profile ? profile : await this.get('/x/relation/stat', { vmid: id })
         return { ...base, type, title: text(profile.name) ?? invalid(), author: author(profile), description: text(profile.sign),
           cover: image(profile.top_photo), stats: stats({ 粉丝: relation.follower, 关注: relation.following, 获赞: profile.likes }), liveStatus: num(object(profile.live_room).liveStatus) }
       }
@@ -317,7 +362,7 @@ export class BiliClient {
     }
   }
 
-  private async dynamicFeed(uid: string, old: string | undefined, feed: SubscriptionFeed) {
+  private async dynamicFeed(uid: string, old: string | undefined, feed: SubscriptionFeed, includeVideos: boolean) {
     const previous = BigInt(identifier(old ?? '0'))
     let newest = previous, offset = ''
     const offsets = new Set<string>(), seen = new Set<string>()
@@ -332,9 +377,11 @@ export class BiliClient {
         if (value > newest) newest = value
         if (old === undefined || value <= previous || seen.has(id)) continue
         seen.add(id)
-        // Upload announcements are delivered by the archive stream under their video key.
-        if (item.type === 'DYNAMIC_TYPE_AV') continue
-        feed.events.push({ key: `dynamic:${id}`, cursor: id, card: dynamicCard({ type: 'dynamic', id, url: `https://t.bilibili.com/${id}` }, item) })
+        if (item.type === 'DYNAMIC_TYPE_AV' && !includeVideos) continue
+        const archive = object(object(object(object(item.modules).module_dynamic).major).archive)
+        const videoId = text(archive.bvid) ?? (archive.aid === undefined ? undefined : `av${identifier(archive.aid)}`)
+        const key = item.type === 'DYNAMIC_TYPE_AV' && videoId ? `video:${videoId}` : `dynamic:${id}`
+        feed.events.push({ key, cursor: id, card: dynamicCard({ type: 'dynamic', id, url: `https://t.bilibili.com/${id}` }, item) })
       }
       if (old === undefined || crossed || data.has_more === false || data.has_more === 0) {
         feed.cursors.dynamic = String(newest)
@@ -401,7 +448,8 @@ export class BiliClient {
 
   private async liveFeed(uid: string, cursors: Params, feed: SubscriptionFeed) {
     const profile = await this.profile(uid)
-    const room = profile.live_room === null ? { liveStatus: 0 } : requiredObject(profile.live_room)
+    const room = profile.live_room === null ? { liveStatus: 0 } : profile.live_room === undefined
+      ? await this.get('/room/v1/Room/getRoomInfoOld', { mid: uid }, live) : requiredObject(profile.live_room)
     const status = num(room.liveStatus ?? room.live_status) ?? invalid()
     const online = status === 1
     const roomId = online ? identifier(room.roomid ?? room.room_id) : ''
@@ -427,9 +475,24 @@ export class BiliClient {
 
   async userFeed(uid: string, cursors: Params): Promise<SubscriptionFeed> {
     const feed: SubscriptionFeed = { events: [], cursors: { ...cursors } }
-    await this.dynamicFeed(uid, cursors.dynamic, feed)
-    await this.videoFeed(uid, cursors, feed)
-    await this.liveFeed(uid, cursors, feed)
+    const anonymous = !/(?:^|;\s*)SESSDATA=[^;\s]+/i.test((await this.credentials.get()).cookie ?? '')
+    const failures: BiliApiError[] = []
+    const collect = async (load: (part: SubscriptionFeed) => Promise<void>): Promise<boolean> => {
+      const part: SubscriptionFeed = { events: [], cursors: {} }
+      try { await load(part) }
+      catch (error) {
+        if (!anonymous || !riskControl(error)) throw error
+        failures.push(error)
+        return false
+      }
+      feed.events.push(...part.events)
+      Object.assign(feed.cursors, part.cursors)
+      return true
+    }
+    const videosAvailable = await collect(part => this.videoFeed(uid, cursors, part))
+    await collect(part => this.dynamicFeed(uid, cursors.dynamic, part, !videosAvailable))
+    await collect(part => this.liveFeed(uid, cursors, part))
+    if (failures.length === 3) throw failures[0]
     feed.events.sort(compareEvents)
     return feed
   }

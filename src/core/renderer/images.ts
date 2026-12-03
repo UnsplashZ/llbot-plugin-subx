@@ -129,6 +129,16 @@ function normalizeImageUrl(rawUrl: string): string {
   return trimmed
 }
 
+function imageReferer(url: string): string | undefined {
+  const hostname = new URL(url).hostname.replace(/\.+$/, '')
+  const platforms = [
+    { domains: ['hdslb.com', 'bilibili.com'], referer: 'https://www.bilibili.com/' },
+    { domains: ['xhscdn.com', 'xiaohongshu.com'], referer: 'https://www.xiaohongshu.com/' },
+    { domains: ['douyinpic.com', 'byteimg.com', 'snssdk.com', 'douyin.com', 'iesdouyin.com'], referer: 'https://www.douyin.com/' },
+  ]
+  return platforms.find(platform => platform.domains.some(domain => hostname === domain || hostname.endsWith(`.${domain}`)))?.referer
+}
+
 async function resolveRasterImage(
   buffer: Buffer,
   limits: { maxBytes: number; maxDimension: number; maxPixels: number },
@@ -256,12 +266,14 @@ export class ImageLoader {
 
   private async fetchAndValidate(url: string): Promise<ResolvedImage | null> {
     try {
+      const referer = imageReferer(url)
       const response = await this.http.request(url, {
         method: 'GET',
         timeoutMs: this.timeoutMs,
         maxBytes: this.limits.maxBytes,
         headers: {
           Accept: 'image/png,image/jpeg,image/webp,image/gif',
+          ...(referer ? { Referer: referer } : {}),
         },
       })
       if (response.status < 200 || response.status >= 300) {

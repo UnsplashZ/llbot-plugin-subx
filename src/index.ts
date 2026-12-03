@@ -45,6 +45,28 @@ export function apply(ctx: Context, config: Config): void {
   let loginTask: Promise<void> | undefined
   let refreshTask: Promise<void> | undefined
 
+  const platforms = Object.entries(config.platforms).filter(([, enabled]) => enabled === true).map(([platform]) => platform)
+  log.info(`SubX loaded; platforms: ${platforms.join(', ') || 'none'}; subscriptions: ${config.subscription.enabled ? 'enabled' : 'disabled'}; polling: ${config.subscription.checkIntervalSeconds}s`)
+  void credentials.ready.catch(() => { if (!controller.signal.aborted) log.warn('SubX credential storage initialization failed') })
+
+  async function logFailure(context: string, error: unknown): Promise<void> {
+    let pair
+    try { pair = await credentials.get() }
+    catch { log.warn(`${context}; diagnostics unavailable while credential storage is inaccessible`); return }
+    const secrets = [pair.cookie, pair.refreshToken, config.bilibili.cookie, config.bilibili.refreshToken, config.platforms.xiaohongshuCookie]
+      .flatMap(value => value ? [value, ...value.split(';').map(field => field.slice(field.indexOf('=') + 1).trim()).filter(Boolean)] : [])
+      .sort((left, right) => right.length - left.length)
+    let message = error instanceof Error ? error.message : 'Unknown error'
+    for (const secret of secrets) message = message.replaceAll(secret, '[redacted]')
+    message = message.replace(/https?:\/\/[^\s)]+/g, address => address.split(/[?#]/, 1)[0])
+      .replace(/((?:cookie|authorization)\s*[:=]\s*).*/gi, '$1[redacted]')
+      .replace(/((?:cookie|authorization|[\w-]*token|SESSDATA|bili_jct)\s*[:=]\s*)[^\s;,]+/gi, '$1[redacted]')
+      .replace(/[\r\n]/g, ' ').slice(0, 500)
+    const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+    const label = typeof code === 'number' || typeof code === 'string' && /^[A-Z_]+$/.test(code) ? `; code=${code}` : ''
+    log.warn(`${context}${label}; ${message}`)
+  }
+
   const track = <T>(task: Promise<T>): Promise<T> => {
     active.add(task)
     void task.finally(() => active.delete(task)).catch(() => {})
@@ -140,7 +162,7 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   registerCommands(ctx, config, {
-    store, resolve: text => links.resolveText(text), card, sendCard, login, signal: controller.signal,
+    store, resolve: text => links.resolveText(text), card, sendCard, login, isLoggedIn: () => bili.isLoggedIn(), signal: controller.signal,
     feed: (kind, id) => kind === 'user' ? bili.userFeed(id, {}) : bili.bangumiFeed(id, {}),
   })
 
@@ -157,7 +179,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('bot/message', async (session, next) => {
     if (!session.channelId || session.userId === session.selfId || !session.isDirect && !groupEnabled(config, session.channelId)) return next()
     const input = messageInput(session)
-    if (/^\s*\/?(?:登录B站|订阅用户|取消订阅|订阅番剧|订阅列表|subx帮助)(?:\s|$)/.test(input)) return next()
+    if (/^\s*\/?(?:登录B站|订阅用户|取消订阅番剧|取消订阅|订阅番剧|订阅列表|subx帮助|subx状态|subx_status)(?:\s|$)/.test(input)) return next()
     await track((async () => {
       try {
         const found = (await links.resolveText(input)).filter(allowed).slice(0, 5)
@@ -169,12 +191,12 @@ export function apply(ctx: Context, config: Config): void {
           try {
             await sendCard(session, await card(link))
             if (config.cacheDuration > 0) cooldown.set(key, true)
-          } catch {
-            if (!controller.signal.aborted) log.warn('Link preview failed; no cooldown applied')
+          } catch (error) {
+            if (!controller.signal.aborted) await logFailure(`Link preview failed (${link.type}); no cooldown applied`, error)
           } finally { sending.delete(key) }
         }
-      } catch {
-        if (!controller.signal.aborted) log.warn('Message link resolution failed')
+      } catch (error) {
+        if (!controller.signal.aborted) await logFailure('Message link resolution failed', error)
       }
     })())
     return next()
