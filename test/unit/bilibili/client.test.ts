@@ -187,6 +187,80 @@ describe('content API', () => {
   })
 })
 
+describe('resolved author enrichment', () => {
+  const enrichedOwner = { mid: '7', name: 'Profile name', face: `${cdn}/profile.jpg`, level_info: { current_level: 6 },
+    official_verify: { type: 1, desc: 'Official account' }, pendant: { image: `${cdn}/frame.png` },
+    vip: { status: 1, label: { text: '年度大会员' } } }
+  it.each(['video', 'dynamic', 'opus', 'article'] as const)('fills missing %s author fields from the card endpoint', async type => {
+    const primaryOwner = { mid: '7', name: 'Primary name', face }
+    const post = dynamic('123')
+    const { client, calls } = fixture({
+      [paths.view]: () => ok({ title: 'Video', owner: primaryOwner }),
+      [paths.detail]: () => ok({ item: { ...post, modules: { ...post.modules, module_author: primaryOwner } } }),
+      [paths.article]: () => ok({ title: 'Article', summary: 'Text', author: primaryOwner }),
+      [paths.card]: () => ok({ card: enrichedOwner }),
+    })
+    const card = await client.resolve(link(type, '123'))
+    expect(card.author).toMatchObject({ uid: '7', name: 'Primary name', avatar: face, level: 6, verifyType: 1,
+      verified: true, label: 'Official account', pendant: `${cdn}/frame.png`, vipLabel: '年度大会员' })
+    const request = calls.find(call => call.url.pathname === paths.card)!
+    expect(Object.fromEntries(request.url.searchParams)).toEqual({ mid: '7', photo: 'false' })
+  })
+  it('preserves primary metadata, including level zero and false verification', async () => {
+    const primaryOwner = { ...owner, mid: 7, level: 0, official_verify: { type: -1, desc: 'Primary label' },
+      pendant: `${cdn}/primary-frame.png`, vip: { label: { text: 'Primary VIP' } } }
+    const { client } = fixture({ [paths.view]: () => ok({ title: 'Video', owner: primaryOwner }), [paths.card]: () => ok({ card: enrichedOwner }) })
+    expect((await client.resolve(link('video', 'av1'))).author).toMatchObject({ name: '作者', avatar: face, level: 0, verified: false,
+      verifyType: 1, label: 'Primary label', pendant: `${cdn}/primary-frame.png`, vipLabel: 'Primary VIP' })
+  })
+  it('shares cached profiles across content types and refreshes them after ten minutes', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    try {
+      const post = dynamic('123')
+      const { client, calls } = fixture({
+        [paths.view]: () => ok({ title: 'Video', owner: { ...owner, mid: '7' } }),
+        [paths.detail]: () => ok({ item: { ...post, modules: { ...post.modules, module_author: { ...owner, mid: '7' } } } }),
+        [paths.card]: () => ok({ card: enrichedOwner }),
+      })
+      await client.resolve(link('video', 'av1'))
+      await client.resolve(link('dynamic', '123'))
+      expect(calls.filter(call => call.url.pathname === paths.card)).toHaveLength(1)
+      clock.mockReturnValue(1000 + 10 * 60 * 1000)
+      await client.resolve(link('video', 'av2'))
+      expect(calls.filter(call => call.url.pathname === paths.card)).toHaveLength(2)
+    } finally { clock.mockRestore() }
+  })
+  it.each([undefined, () => ({ code: -412 }), () => ({ body: 'invalid JSON' }), () => ok({ card: null })])('keeps the primary author when enrichment fails: %s', async reply => {
+    const { client, calls } = fixture({ [paths.view]: () => ok({ title: 'Video', owner: { ...owner, mid: '7' } }),
+      ...(reply ? { [paths.card]: reply } : {}) })
+    expect((await client.resolve(link('video', 'av1'))).author).toMatchObject({ uid: '7', name: '作者', avatar: face, verifyType: 1 })
+    expect((await client.resolve(link('video', 'av2'))).author?.level).toBeUndefined()
+    expect(calls.filter(call => call.url.pathname === paths.card)).toHaveLength(2)
+  })
+  it.each([{ ...owner }, { ...enrichedOwner }])('skips lookup without a UID or with complete metadata', async primaryOwner => {
+    const { client, calls } = fixture({ [paths.view]: () => ok({ title: 'Video', owner: primaryOwner }) })
+    await client.resolve(link('video', 'av1'))
+    expect(calls.some(call => call.url.pathname === paths.card)).toBe(false)
+  })
+  it('uses the article UID when the article API returns a scalar author', async () => {
+    const { client } = fixture({ [paths.article]: () => ok({ title: 'Article', summary: 'Text', mid: 7, author: 'Primary author', author_face: face }),
+      [paths.card]: () => ok({ card: enrichedOwner }) })
+    expect((await client.resolve(link('article', '123'))).author).toMatchObject({ uid: '7', name: 'Primary author', avatar: face, level: 6 })
+  })
+  it('does not enrich authors during subscription polling', async () => {
+    const post = dynamic('8')
+    const { client, calls } = feedFixture({
+      [paths.dynamics]: () => ok({ items: [{ ...post, modules: { ...post.modules, module_author: { ...owner, mid: '7' } } }], has_more: false }),
+      [paths.videos]: () => ok({ list: { vlist: [{ bvid: 'BVnew', title: 'Video', created: 110, owner: { name: '作者', mid: '7' } }] } }),
+      [paths.card]: () => ok({ card: enrichedOwner }),
+    })
+    const feed = await client.userFeed('7', { dynamic: '7', video: 'BVold', videoTime: '90', live: '0' })
+    expect(feed.events).toHaveLength(2)
+    expect(feed.events.every(event => event.card.author?.level === undefined)).toBe(true)
+    expect(calls.some(call => call.url.pathname === paths.card)).toBe(false)
+  })
+})
+
 describe('long-tail dispatch', () => {
   const media = [{ id: 88, title: '作品', cover, pic: cover }]
   const cases: { type: LinkDescriptor['type']; meta?: Record<string, string>; host?: string; routes: [string, Record<string, string>, unknown][]; card: object }[] = [

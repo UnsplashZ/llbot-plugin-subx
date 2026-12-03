@@ -43,7 +43,7 @@ export function formatTimestamp(timestamp: number | undefined): string {
 }
 
 export function truncateText(text: string | undefined, maxChars: number): string {
-  const clean = String(text ?? '').replace(/\r\n/g, '\n').trim()
+  const clean = String(text ?? '').replace(/\r\n/g, '\n').replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '').trim()
   if (!clean) return ''
   const chars = Array.from(clean)
   if (chars.length <= maxChars) return clean

@@ -1,5 +1,6 @@
 import type { CardData, CardImage, HttpClient, HttpOptions, HttpResult, LinkDescriptor, SubscriptionEvent, SubscriptionFeed } from '../../types.js'
 import type { CredentialStore } from './credentials.js'
+import { LruCache } from '../cache.js'
 import { WbiClient } from './wbi.js'
 
 type Row = Record<string, unknown>
@@ -60,11 +61,13 @@ function gallery(pics: CardImage[]): Pick<CardData, 'images' | 'media'> {
 }
 function author(value: unknown): CardData['author'] {
   const row = object(value), name = text(row.name, row.uname, row.author_name, row.nickname)
+  const uid = text(row.mid, row.uid) ?? num(row.mid ?? row.uid)?.toString()
   const verify = object(row.official_verify ?? row.officialVerify ?? row.official)
   const type = num(verify.type)
   const decoration = object(row.decorate ?? row.decorate_card ?? row.decorateCard), fan = object(decoration.fan)
   const vip = object(row.vip), vipLabel = object(vip.label)
   return name ? {
+    uid: uid && /^[1-9]\d*$/.test(uid) ? uid : undefined,
     name, avatar: url(row.face ?? row.avatar), verified: type === undefined ? undefined : type >= 0, label: text(verify.title, verify.desc),
     verifyType: type === 0 || type === 1 ? type : undefined,
     level: num(row.level ?? object(row.level_info).current_level),
@@ -167,6 +170,7 @@ function riskControl(error: unknown): error is BiliApiError {
 
 export class BiliClient {
   private readonly wbi: WbiClient
+  private readonly authorCache = new LruCache<NonNullable<CardData['author']>>(256, 10 * 60 * 1000)
   private fingerprint?: { cookie: string; expires: number }
   private fingerprintPending?: Promise<string>
   constructor(private readonly http: HttpClient, private readonly credentials: Pick<CredentialStore, 'get'>, private readonly signal?: AbortSignal) {
@@ -253,13 +257,40 @@ export class BiliClient {
   }
   private season(params: Params) { return this.get('/pgc/view/web/season', params) }
 
+  private async enrichAuthor(uid: string): Promise<CardData['author']> {
+    const cached = this.authorCache.get(uid)
+    if (cached) return cached
+    try {
+      const data = await this.get('/x/web-interface/card', { mid: uid, photo: 'false' })
+      const enriched = author(requiredObject(data.card))
+      if (enriched) this.authorCache.set(uid, enriched)
+      return enriched
+    } catch {
+      return undefined
+    }
+  }
+
+  private async enrichCardAuthor(card: CardData): Promise<CardData> {
+    const current = card.author
+    if (!current?.uid || (current.level !== undefined && current.verifyType !== undefined && current.pendant !== undefined)) return card
+    const enriched = await this.enrichAuthor(current.uid)
+    if (enriched) {
+      card.author = { ...current,
+        level: current.level ?? enriched.level, verifyType: current.verifyType ?? enriched.verifyType,
+        verified: current.verified ?? enriched.verified, label: current.label ?? enriched.label,
+        pendant: current.pendant ?? enriched.pendant, vipLabel: current.vipLabel ?? enriched.vipLabel,
+      }
+    }
+    return card
+  }
+
   async resolve(link: LinkDescriptor): Promise<CardData> {
     const { type, id, meta } = link
     const base = { type, id, url: link.url }
     switch (type) {
       case 'video': {
         const params: Params = /^BV/i.test(id) ? { bvid: id } : { aid: identifier(id.replace(/^av/i, '')) }
-        return videoCard({ ...base, type }, await this.get('/x/web-interface/view', params))
+        return this.enrichCardAuthor(videoCard({ ...base, type }, await this.get('/x/web-interface/view', params)))
       }
       case 'bangumi': case 'media': case 'ep': {
         let seasonId = id.replace(/^(md|ss|ep)/i, '')
@@ -273,7 +304,7 @@ export class BiliClient {
       }
       case 'dynamic': case 'opus': {
         const data = await this.get('/x/polymer/web-dynamic/v1/detail', { id, features: 'itemOpusStyle' })
-        return dynamicCard({ ...base, type }, requiredObject(data.item))
+        return this.enrichCardAuthor(dynamicCard({ ...base, type }, requiredObject(data.item)))
       }
       case 'article': {
         const data = await this.get('/x/article/viewinfo', { id: id.replace(/^cv/, '') })
@@ -285,9 +316,9 @@ export class BiliClient {
           const holder = html.match(/<(div|article)\b[^>]*(?:id="read-article-holder"|class="[^"\n]*(?:article-holder|opus-module-content)[^"\n]*")[^>]*>([\s\S]*?)<\/\1>/i)
           description = plain(holder?.[2]?.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '').replace(/<\/p>/gi, '\n'))?.slice(0, 2500)
         }
-        return { ...base, type, title: text(data.title) ?? invalid(), description,
-          author: author(typeof data.author === 'object' ? data.author : { name: text(data.author_name, data.author, data.uname), face: data.author_face }), publishedAt: num(data.publish_time),
-          cover: image(text(data.banner_url, data.origin_image_url)) ?? pics[0], ...gallery(pics), stats: stats({ 阅读: counts.view ?? data.view, 点赞: counts.like ?? data.like, 收藏: counts.favorite ?? data.favorite }) }
+        return this.enrichCardAuthor({ ...base, type, title: text(data.title) ?? invalid(), description,
+          author: author(typeof data.author === 'object' ? data.author : { mid: data.mid, uid: data.uid, name: text(data.author_name, data.author, data.uname), face: data.author_face }), publishedAt: num(data.publish_time),
+          cover: image(text(data.banner_url, data.origin_image_url)) ?? pics[0], ...gallery(pics), stats: stats({ 阅读: counts.view ?? data.view, 点赞: counts.like ?? data.like, 收藏: counts.favorite ?? data.favorite }) })
       }
       case 'live': {
         const room = await this.get('/room/v1/Room/get_info', { room_id: id }, live)

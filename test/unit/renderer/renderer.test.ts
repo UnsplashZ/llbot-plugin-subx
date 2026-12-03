@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { CardRenderer, formatText, renderQr } from '../../../src/core/renderer/index.js'
 import { collectCardImageUrls, ImageLoader, inspectRasterImage } from '../../../src/core/renderer/images.js'
 import { buildCardLayout, type Element } from '../../../src/core/renderer/layout.js'
-import { iconUri } from '../../../src/core/renderer/icons.js'
+import { iconUri, typeIconUri, verifyIconUri } from '../../../src/core/renderer/icons.js'
 import { isNightModeActive, resolveCardTheme } from '../../../src/core/renderer/theme.js'
 import { getBundledFontPaths, loadBundledFonts } from '../../../src/core/renderer/wasm.js'
 import type { CardData, HttpClient } from '../../../src/types.js'
@@ -50,11 +50,13 @@ describe('original card layout contracts', () => {
     const card: CardData = { ...primaryCards[0], author: { name: '作者', avatar: artwork.url, verifyType: 0, level: 6,
       pendant: artwork.url, decorationCard: artwork.url, fanNumber: '00123', fanColor: '#112233' } }
     const tree = await layout(card)
-    expect(find(tree, 'avatar-wrapper')[0].props.style).toMatchObject({ width: 128, height: 128 })
-    expect(find(tree, 'avatar')[0].props.style).toMatchObject({ width: 76, height: 76 })
-    expect(find(tree, 'avatar-frame')[0].props.style).toMatchObject({ width: 128, height: 128, position: 'absolute' })
+    expect(find(tree, 'avatar-wrapper')[0].props.style).toMatchObject({ width: 134, height: 134, overflow: 'visible' })
+    expect(find(tree, 'avatar')[0].props.style).toMatchObject({ width: 84, height: 84 })
+    expect(find(tree, 'avatar')[0].props.style.border).toBeUndefined()
+    expect(find(tree, 'avatar-frame')[0].props.style).toMatchObject({ width: 160, height: 160, position: 'absolute', top: -13, left: -13 })
     const verification = find(tree, 'verify-badge')[0]
-    expect(verification.props.style).toMatchObject({ width: 30, height: 30, position: 'absolute' })
+    expect(verification.props.style).toMatchObject({ width: 32, height: 32, position: 'absolute', right: 7, bottom: 7,
+      boxShadow: '0 2px 10px rgba(0,0,0,0.22)' })
     expect(Buffer.from(verification.props.src!.split(',')[1], 'base64').toString()).toContain('#FFC62E')
     expect(find(tree, 'author-name')[0].props.style).toMatchObject({ fontSize: 36, fontWeight: 700 })
     expect(words(find(tree, 'author-level')[0])).toBe('Lv6')
@@ -63,9 +65,13 @@ describe('original card layout contracts', () => {
     expect(words(find(tree, 'pub-time')[0])).toContain(' • 时长: 5:18')
     expect(words(find(tree, 'fan-number')[0])).toBe('No.00123')
     expect(find(tree, 'fan-number')[0].props.style.color).toBe('#112233')
+    expect(find(tree, 'fan-number')[0].props.style).toMatchObject({ top: 0, bottom: 0, left: 80, alignItems: 'center' })
+    expect(find(tree, 'decoration-card')[0].props.style).toMatchObject({ height: 96, objectFit: 'contain', filter: 'drop-shadow(0 2px 8px rgba(0,0,0,0.1))' })
     expect(words(tree)).not.toContain('认证')
     const plain = await layout({ ...card, author: { ...card.author!, pendant: undefined, verifyType: 1 } })
+    expect(find(plain, 'avatar-wrapper')[0].props.style).toMatchObject({ width: 96, height: 96, overflow: 'visible' })
     expect(find(plain, 'avatar')[0].props.style).toMatchObject({ width: 96, height: 96 })
+    expect(find(plain, 'verify-badge')[0].props.style).toMatchObject({ width: 32, height: 32, right: -2, bottom: -2 })
     expect(Buffer.from(find(plain, 'verify-badge')[0].props.src!.split(',')[1], 'base64').toString()).toContain('#4AC7FF')
   })
   it('centers the profile, keeps UID profile-only and displays VIP and compact statistics', async () => {
@@ -76,7 +82,59 @@ describe('original card layout contracts', () => {
     expect(words(find(tree, 'user-id')[0])).toBe(`UID: ${card.id}`)
     expect(find(await layout(card, false), 'user-id')).toHaveLength(0)
     expect(words(find(tree, 'vip-label')[0])).toBe('年度大会员')
+    expect(find(tree, 'vip-label')[0].props.style).toMatchObject({ padding: '3px 8px', borderRadius: 6, backgroundColor: '#FB7299' })
     expect(find(tree, 'user-stats')[0].props.style).toMatchObject({ justifyContent: 'center', borderRadius: 12 })
+  })
+  it.each(['dynamic', 'video', 'article', 'live', 'generic'] as const)('uses the same header avatar geometry for %s', async type => {
+    for (const hasFrame of [false, true]) {
+      const tree = await layout({ ...simple, type, author: { name: '作者', avatar: artwork.url, verifyType: 1,
+        pendant: hasFrame ? artwork.url : undefined } })
+      expect(find(tree, 'avatar-wrapper')[0].props.style.width).toBe(hasFrame ? 134 : 96)
+      expect(find(tree, 'avatar')[0].props.style.width).toBe(hasFrame ? 84 : 96)
+      expect(find(tree, 'verify-badge')[0].props.style).toMatchObject({ width: 32, height: 32, right: hasFrame ? 7 : -2, bottom: hasFrame ? 7 : -2 })
+    }
+  })
+  it.each([false, true])('positions the profile verification on the avatar rim with frame=%s', async hasFrame => {
+    const tree = await layout({ ...primaryCards[5], author: { ...primaryCards[5].author!, pendant: hasFrame ? artwork.url : undefined } })
+    expect(find(tree, 'avatar-wrapper')[0].props.style).toMatchObject({ width: hasFrame ? 240 : 150, height: hasFrame ? 240 : 150 })
+    expect(find(tree, 'avatar')[0].props.style).toMatchObject({ width: 150, height: 150 })
+    expect(find(tree, 'verify-badge')[0].props.style).toMatchObject({ width: 34, height: 34, right: hasFrame ? 42 : 4, bottom: hasFrame ? 42 : 4 })
+    if (hasFrame) expect(find(tree, 'avatar-frame')[0].props.style).toMatchObject({ width: 240, height: 240, top: 0, left: 0 })
+    else expect(find(tree, 'avatar-frame')).toHaveLength(0)
+  })
+  it('keeps repost avatars compact and ignores their pendants', async () => {
+    const tree = await layout({ ...primaryCards[2], original: { ...simple, author: { name: '原作者', avatar: artwork.url, pendant: artwork.url, verifyType: 0 } } })
+    const original = find(tree, 'orig-header')[0]
+    expect(find(original, 'avatar-wrapper')[0].props.style).toMatchObject({ width: 56, height: 56 })
+    expect(find(original, 'avatar')[0].props.style).toMatchObject({ width: 56, height: 56 })
+    expect(find(original, 'avatar-frame')).toHaveLength(0)
+    expect(find(original, 'verify-badge')[0].props.style).toMatchObject({ width: 20, height: 20, right: -2, bottom: -2 })
+  })
+  it('falls back to an unframed avatar when the pendant cannot be loaded', async () => {
+    const tree = await layout({ ...primaryCards[0], author: { ...primaryCards[0].author!, pendant: 'data:image/png;base64,AAAA' } })
+    expect(find(tree, 'avatar-wrapper')[0].props.style.width).toBe(96)
+    expect(find(tree, 'avatar-frame')).toHaveLength(0)
+    expect(find(tree, 'verify-badge')[0].props.style.right).toBe(-2)
+  })
+  it.each([0, 1, 2, 3, 4, 5, 6, 7, 9, 10])('renders level %i with the original badge styling', async level => {
+    const tree = await layout({ ...primaryCards[0], author: { name: '作者', level, vipLabel: '大会员' } })
+    const badge = find(tree, 'author-level')[0]
+    expect(words(badge)).toBe(`Lv${level}`)
+    expect(badge.props.style).toMatchObject({ fontSize: 16, fontWeight: 700, padding: '3px 9px', borderRadius: 10, boxShadow: '0 2px 4px rgba(0,0,0,0.12)' })
+    if (level >= 7) expect(badge.props.style.backgroundImage).toBe('linear-gradient(135deg, #FF0000, #FFB300, #FFFF00, #00FF00, #00FFFF, #0000FF, #8B00FF)')
+    else expect(badge.props.style.backgroundColor).toBe(['#BFBFBF', '#BFBFBF', '#95DDB2', '#92D1E5', '#FFB37C', '#FF6C00', '#FF0000'][level])
+    expect(find(tree, 'vip-label')).toHaveLength(0)
+  })
+  it.each([0, 1] as const)('preserves the official lightning badge and white ring for type %s', type => {
+    const svg = Buffer.from(verifyIconUri(type).split(',')[1], 'base64').toString()
+    expect(svg).toContain('<circle cx="512" cy="512" r="512" fill="#FFFFFF"/>')
+    expect(svg).toContain(`<circle cx="512" cy="512" r="418.909091" fill="${type === 0 ? '#FFC62E' : '#4AC7FF'}"/>`)
+    expect(svg).toContain('<path d="M474.112 763.950545')
+    expect(svg).toContain('l-249.483636 255.208727z" fill="#FFFFFF"/>')
+  })
+  it.each(['dynamic', 'opus'] as const)('uses a feed type icon for %s instead of a comment bubble', type => {
+    expect(typeIconUri(type)).toBe(iconUri('feed', '#FFFFFF'))
+    expect(typeIconUri(type)).not.toBe(iconUri('comment', '#FFFFFF'))
   })
   it.each(['', '#原神# #妮露#'])('does not repeat a dynamic opening line as a title: %s', async title => {
     const card: CardData = { ...simple, type: 'dynamic', title, description: '#原神# #妮露#\n#生日快乐#\n下一行' }
@@ -113,8 +171,19 @@ describe('original card layout contracts', () => {
     const multiline = await renderer.render({ ...simple, type: 'dynamic', title: '', description: '#话题#\r\n\r\n正文' })
     const oneLine = PNG.sync.read(plain), severalLines = PNG.sync.read(wrapped), blankLine = PNG.sync.read(multiline)
     expect(severalLines.height).toBeGreaterThan(oneLine.height + 50)
-    expect(blankLine.height - oneLine.height).toBeGreaterThanOrEqual(104)
+    expect(blankLine.height - oneLine.height).toBeGreaterThanOrEqual(70)
+    expect(blankLine.height - oneLine.height).toBeLessThanOrEqual(72)
     expect(countPixels(oneLine, [0, 161, 214, 255])).toBeGreaterThan(100)
+  })
+  it('uses compact blank-line spacers in dynamic and repost descriptions', async () => {
+    const card: CardData = { ...simple, type: 'dynamic', title: '', description: '第一段\n \n\n第二段',
+      original: { ...simple, title: '', description: '原文\n\n下一段' } }
+    const tree = await layout(card)
+    const body = find(tree, 'text-content')[0], original = find(tree, 'orig-text')[0]
+    expect(find(body, 'text-spacer').map(spacer => spacer.props.style.height)).toEqual([18, 18])
+    expect(find(original, 'text-spacer')[0].props.style.height).toBe(12)
+    expect(find(body, 'text-line')).toHaveLength(2)
+    expect(words(body)).toBe('第一段\n\n\n第二段')
   })
   it.each([2, 3, 4, 5, 6, 7, 8, 9])('uses square top-aligned cells for %i photos', async count => {
     const images = Array.from({ length: count }, (_, index) => ({ ...artwork, url: `${artwork.url.slice(0, 60)}${' '.repeat(index)}${artwork.url.slice(60)}` }))
@@ -131,11 +200,12 @@ describe('original card layout contracts', () => {
     expect(find(tree, 'orig-header')[0].props.style.padding).toBe(16)
     expect(find(tree, 'orig-content')[0].props.style.padding).toBe(16)
     const bar = find(tree, 'action-bar')[0]
-    expect(bar.props.style).toMatchObject({ gap: 48, paddingTop: 20, marginTop: 20, borderTop: '1px solid rgba(0, 0, 0, 0.08)' })
+    expect(bar.props.style).toMatchObject({ alignItems: 'center', gap: 48, paddingTop: 22, marginTop: 8, borderTop: '1px solid rgba(0, 0, 0, 0.08)' })
     expect(bar.props.style.backgroundColor).toBeUndefined()
     expect(find(bar, 'stat-value').map(words)).toEqual(['1', '2', '3'])
     expect(find(bar, 'stat-icon-转发')[0].props.src).toBe(iconUri('share', '#5A5F66'))
     expect(find(bar, 'stat-icon-评论')[0].props.style.width).toBe(32)
+    for (const value of find(bar, 'stat-value')) expect(value.props.style).toMatchObject({ fontWeight: 500, color: '#5A5F66' })
   })
   it('orders video, live, season and external content using each type contract', async () => {
     const video = await layout({ ...primaryCards[0], description: '-' })

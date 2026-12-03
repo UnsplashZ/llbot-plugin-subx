@@ -171,11 +171,14 @@ export function resolveCardTheme(
   card: CardData,
   options: RendererOptions,
   now: Date = new Date(),
+  contentColors: string[] = [],
 ): CardTheme {
   const isNight = isNightModeActive(options, now)
   const badge = resolveTypeBadge(card)
   const accentColor1 = normalizeHexColor(options.gradientColor1, DEFAULT_PREVIEW_ATMOSPHERE_COLOR1)
   const accentColor2 = normalizeHexColor(options.gradientColor2, DEFAULT_PREVIEW_ATMOSPHERE_COLOR2)
+  const contentColor = contentColors.map(color => normalizeHexColor(color, '')).find(Boolean)
+  const tintAlpha = isNight ? 0.16 : 0.18
 
   const baseGradient = isNight ? FIXED_PREVIEW_DARK_BASE_GRADIENT : FIXED_PREVIEW_BASE_GRADIENT
   const overlayGradient = isNight
@@ -210,6 +213,7 @@ export function resolveCardTheme(
     badgeBg,
     badgeTextColor: '#FFFFFF',
     gradientLayers: [
+      ...(contentColor ? [`radial-gradient(ellipse 96% 72% at 36% 14%, ${hexToRgba(contentColor, tintAlpha)} 0%, ${hexToRgba(contentColor, tintAlpha * 0.55)} 42%, ${hexToRgba(contentColor, tintAlpha * 0.22)} 68%, transparent 86%)`] : []),
       `radial-gradient(ellipse 88% 64% at 84% 14%, ${hexToRgba(accentColor1, isNight ? 0.16 : 0.34)} 0%, transparent 76%)`,
       `radial-gradient(ellipse 86% 62% at 16% 84%, ${hexToRgba(accentColor2, isNight ? 0.14 : 0.30)} 0%, transparent 76%)`,
     ],

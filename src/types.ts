@@ -21,6 +21,7 @@ export interface CardData {
   title: string
   description?: string
   author?: {
+    uid?: string
     name: string
     avatar?: string
     verified?: boolean

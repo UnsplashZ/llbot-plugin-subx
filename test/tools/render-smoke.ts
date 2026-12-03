@@ -25,7 +25,7 @@ function checkContent(png: PNG, card: CardData, night: boolean) {
     return (png.data[i] + png.data[i + 1] + png.data[i + 2]) / 3
   }
   const surface = luminance(700, 45)
-  assert.ok(night ? surface < 70 : surface > 210, `${card.type}: surface color`)
+  assert.ok(night ? surface < 70 : surface > 200, `${card.type}: surface color`)
   const artworkColors = new Set([foreground.join(',')])
   for (const url of cardPictureUrls(card)) {
     const source = PNG.sync.read(Buffer.from(url.split(',')[1], 'base64'))

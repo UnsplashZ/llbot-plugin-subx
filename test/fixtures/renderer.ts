@@ -51,6 +51,14 @@ function landscape(width: number, height: number, variant = 0) {
   return { width, height, url: `data:image/png;base64,${PNG.sync.write(png).toString('base64')}` }
 }
 const wide = landscape(384, 216), tall = landscape(160, 256, 2), square = landscape(128, 128, 4)
+const frame = new PNG({ width: 160, height: 160 })
+for (let row = 0; row < frame.height; row++) {
+  for (let column = 0; column < frame.width; column++) {
+    const distance = Math.hypot(column - 79.5, row - 79.5)
+    if (distance >= 52 && distance <= 76) frame.data.set(distance >= 56 && distance <= 72 ? [91, 164, 182, 255] : [222, 239, 238, 255], (row * frame.width + column) * 4)
+  }
+}
+const pendant = `data:image/png;base64,${PNG.sync.write(frame).toString('base64')}`
 const author = { name: '林间观察员', avatar: square.url, verified: true, verifyType: 0 as const, level: 6, label: '自然摄影师' }
 const items = [{ id: '1001', title: '晨光抵达山脊', description: '关注山野影像更新' }, { id: '1002', title: '海岸线手记', description: '潮间带的四季记录' }]
 function fixture(type: CardType, title: string, data: Partial<CardData> = {}): CardData {
@@ -78,5 +86,7 @@ export const visualCases = [
     description: `${count} 张图片`, images: Array.from({ length: count }, (_, index) => landscape(120, 180, index)) }) })),
   { name: 'external-album', card: fixture('xhs_note', '山间笔记', { author, description: '沿着山路慢慢走。',
     images: Array.from({ length: 7 }, (_, index) => landscape(120, 180, index)) }) },
-  { name: 'framed-author', card: fixture('dynamic', '', { author: { ...author, pendant: square.url, decorationCard: wide.url, fanNumber: '00123', fanColor: '#CC6633' }, description: '头像框与装扮卡' }) },
+  { name: 'framed-author', card: fixture('dynamic', '', { author: { ...author, pendant, decorationCard: wide.url, fanNumber: '00123', fanColor: '#CC6633' }, description: '头像框与装扮卡' }) },
+  { name: 'framed-profile', card: fixture('user', author.name, { author: { ...author, pendant, vipLabel: '年度大会员' }, description: '个人主页头像框' }) },
+  { name: 'rainbow-level', card: fixture('dynamic', '', { author: { ...author, level: 7 }, description: '第一段\n\n第二段', stats: [{ label: '点赞', value: 123 }] }) },
 ]

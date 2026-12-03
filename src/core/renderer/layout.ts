@@ -47,11 +47,13 @@ export function buildCardLayout(card: CardData, theme: CardTheme, assets: Map<st
     return text(value, { fontSize: size, fontWeight: 700, lineHeight: 1.45 }, 1200, size === 42 ? 'title' : 'orig-title')
   }
   function description(data: CardData, original = false): Element | undefined {
-    const value = data.description?.replace(/\r\n/g, '\n').trim()
+    const value = truncateText(data.description, 4000)
     if (!value || value === '-' || (value === data.title.trim() && data.type !== 'dynamic' && data.type !== 'opus')) return
     const fontSize = original ? 20 : 30, lineHeight = original ? 1.7 : 1.75
     const segmenter = new Intl.Segmenter('zh-CN', { granularity: 'word' })
     const children = value.split('\n').flatMap((line, index) => {
+      const lineBreak = index ? box({ height: 0, fontSize: 0, lineHeight: 0 }, ['\n'], 'text-line-break') : undefined
+      if (!line.trim()) return [lineBreak, box({ height: Math.round(fontSize * 0.6), flexShrink: 0 }, [], 'text-spacer')]
       const segments = line.split(/(#[^#]+#)/g).filter(Boolean).flatMap<Element>(part => {
         const topic = /^#[^#]+#$/.test(part)
         const words = topic ? [part] : Array.from(segmenter.segment(part), entry => entry.segment)
@@ -60,7 +62,7 @@ export function buildCardLayout(card: CardData, theme: CardTheme, assets: Map<st
             color: topic ? theme.isNight ? '#4FC3F7' : '#00A1D6' : original ? theme.subtextColor : theme.textColor }, children: [word],
         } }))
       })
-      return [index ? box({ height: 0, fontSize: 0, lineHeight: 0 }, ['\n'], 'text-line-break') : undefined,
+      return [lineBreak,
         box({ flexWrap: 'wrap', alignItems: 'baseline', minHeight: fontSize * lineHeight, flexShrink: 0 }, segments, 'text-line')]
     })
     return column({ gap: 0, fontSize, lineHeight,
@@ -70,18 +72,21 @@ export function buildCardLayout(card: CardData, theme: CardTheme, assets: Map<st
   function avatar(data: CardData, size = 96, framed = true): Element | undefined {
     if (!data.author) return
     const author = data.author, photo = resolve(author.avatar), frame = framed ? resolve(author.pendant) : undefined
-    const wrapperSize = frame ? (size === 150 ? 240 : 128) : size
-    const photoSize = frame && size !== 150 ? 76 : size
+    const wrapperSize = frame ? (size === 150 ? 240 : 134) : size
+    const photoSize = frame && size !== 150 ? 84 : size
+    const frameSize = size === 150 ? 240 : 160
     const portrait = photo ? image(photo.dataUri, photoSize, photoSize, photoSize / 2,
-      { border: `${size === 150 ? 4 : 3}px solid ${theme.cardBg}`, boxShadow: '0 2px 8px rgba(0,0,0,0.08)' }, 'avatar')
+      { ...(!frame || size === 150 ? { border: `${size === 150 ? 4 : 3}px solid ${theme.cardBg}` } : {}),
+        boxShadow: '0 2px 8px rgba(0,0,0,0.08)' }, 'avatar')
       : box({ width: photoSize, height: photoSize, borderRadius: photoSize / 2, backgroundColor: theme.softBg,
         alignItems: 'center', justifyContent: 'center', fontSize: Math.round(photoSize * 0.4), fontWeight: 700 }, [Array.from(author.name)[0]], 'avatar')
     const verifyType = author.verifyType
-    const verifySize = size === 56 ? 20 : 30
-    const offset = (wrapperSize - photoSize) / 2 - (size === 56 ? 2 : 0)
-    return box({ position: 'relative', width: wrapperSize, height: wrapperSize, flexShrink: 0, alignItems: 'center', justifyContent: 'center' }, [
+    const verifySize = size === 56 ? 20 : size === 150 ? 34 : 32
+    const offset = size === 150 ? (frame ? 42 : 4) : frame ? 7 : -2
+    return box({ position: 'relative', width: wrapperSize, height: wrapperSize, overflow: 'visible', flexShrink: 0, alignItems: 'center', justifyContent: 'center' }, [
       portrait,
-      frame ? image(frame.dataUri, wrapperSize, wrapperSize, 0, { position: 'absolute', top: 0, left: 0, objectFit: 'contain' }, 'avatar-frame') : undefined,
+      frame ? image(frame.dataUri, frameSize, frameSize, 0, { position: 'absolute', top: (wrapperSize - frameSize) / 2,
+        left: (wrapperSize - frameSize) / 2, objectFit: 'contain' }, 'avatar-frame') : undefined,
       verifyType !== undefined ? image(verifyIconUri(verifyType), verifySize, verifySize, verifySize / 2,
         { position: 'absolute', right: offset, bottom: offset, boxShadow: '0 2px 10px rgba(0,0,0,0.22)' }, 'verify-badge') : undefined,
     ], 'avatar-wrapper')
@@ -91,9 +96,11 @@ export function buildCardLayout(card: CardData, theme: CardTheme, assets: Map<st
     const author = data.author, level = author.level
     return box({ alignItems: 'center', flexWrap: 'wrap', gap: profile ? 12 : 10, justifyContent: profile ? 'center' : 'flex-start' }, [
       text(author.name, { fontSize: 36, fontWeight: 700, letterSpacing: 0.3 }, 80, 'author-name'),
-      level !== undefined ? text(`Lv${level}`, { fontSize: 16, fontWeight: 700, color: '#FFFFFF', padding: '2px 8px', borderRadius: 10,
-        backgroundColor: levelColors[Math.min(6, Math.max(0, Math.floor(level)))] }, 12, 'author-level') : undefined,
-      profile && author.vipLabel ? text(author.vipLabel, { fontSize: 16, padding: '4px 8px', borderRadius: 4, color: '#FFFFFF', backgroundColor: '#FB7299' }, 32, 'vip-label') : undefined,
+      level !== undefined ? text(`Lv${level}`, { fontSize: 16, fontWeight: 700, color: '#FFFFFF', padding: '3px 9px', borderRadius: 10,
+        boxShadow: '0 2px 4px rgba(0,0,0,0.12)', ...(level >= 7
+          ? { backgroundImage: 'linear-gradient(135deg, #FF0000, #FFB300, #FFFF00, #00FF00, #00FFFF, #0000FF, #8B00FF)' }
+          : { backgroundColor: levelColors[Math.max(0, Math.floor(level))] }) }, 12, 'author-level') : undefined,
+      profile && author.vipLabel ? text(author.vipLabel, { fontSize: 16, padding: '3px 8px', borderRadius: 6, color: '#FFFFFF', backgroundColor: '#FB7299' }, 32, 'vip-label') : undefined,
       data.type === 'live' ? text(data.liveStatus === 1 ? 'LIVE' : 'OFFLINE', { fontSize: 20, fontWeight: 700, padding: '6px 12px', borderRadius: 8,
         backgroundColor: data.liveStatus === 1 ? '#23B26D' : '#7B818A', color: '#FFFFFF' }, 12, 'live-status') : undefined,
     ], 'author-name-row')
@@ -110,9 +117,10 @@ export function buildCardLayout(card: CardData, theme: CardTheme, assets: Map<st
       box({ alignItems: 'center', gap: 18, flex: 1, minWidth: 0 }, [avatar(data), column({ gap: 6, flex: 1, minWidth: 0 }, [
         authorName(data), text(metadata(data), caption, 120, 'pub-time'),
       ], 'author-info')]),
-      decoration ? box({ position: 'relative', flexShrink: 0 }, [
-        image(decoration.dataUri, Math.round(96 * decoration.width / decoration.height), 96, 0, { objectFit: 'contain' }, 'decoration-card'),
-        data.author.fanNumber ? text(`No.${data.author.fanNumber}`, { position: 'absolute', top: 34, left: 80, fontSize: 26,
+      decoration ? box({ position: 'relative', height: 96, flexShrink: 0, alignItems: 'center', justifyContent: 'flex-end' }, [
+        image(decoration.dataUri, Math.round(96 * decoration.width / decoration.height), 96, 0,
+          { objectFit: 'contain', filter: 'drop-shadow(0 2px 8px rgba(0,0,0,0.1))' }, 'decoration-card'),
+        data.author.fanNumber ? text(`No.${data.author.fanNumber}`, { position: 'absolute', top: 0, bottom: 0, left: 80, alignItems: 'center', fontSize: 26,
           fontWeight: 700, color: data.author.fanColor || theme.textColor }, 32, 'fan-number') : undefined,
       ]) : undefined,
     ], 'author-header')
@@ -168,11 +176,11 @@ export function buildCardLayout(card: CardData, theme: CardTheme, assets: Map<st
     const order = action ? ['转发', '评论', '点赞'] : data.type === 'video' ? ['播放', '点赞', '评论'] : undefined
     if (order) entries = order.flatMap(label => entries.filter(entry => entry.label === label))
     if (!entries.length) return
-    return box({ alignItems: 'center', flexWrap: 'wrap', gap: action ? 48 : 30,
-      ...(action ? { borderTop: `1px solid ${theme.dividerColor}`, paddingTop: 20, marginTop: 20 } : {}) }, entries.map(entry =>
+    return box({ alignItems: 'center', flexWrap: 'wrap', gap: action ? 48 : 30, marginTop: 8,
+      ...(action ? { borderTop: `1px solid ${theme.dividerColor}`, paddingTop: 22 } : {}) }, entries.map(entry =>
       box({ alignItems: 'center', gap: 10 }, [
         image(iconUri(statIcons[entry.label] ?? 'document', theme.subtextColor), action ? 32 : 30, action ? 32 : 30, 0, {}, `stat-icon-${entry.label}`),
-        text(entry.label === '评分' ? String(entry.value) : formatNumber(entry.value), { fontSize: 26, color: theme.subtextColor }, 80, 'stat-value'),
+        text(entry.label === '评分' ? String(entry.value) : formatNumber(entry.value), { fontSize: 26, fontWeight: 500, color: theme.subtextColor }, 80, 'stat-value'),
       ], 'stat-item')), action ? 'action-bar' : 'stats')
   }
   function original(data: CardData, width: number): Element {
