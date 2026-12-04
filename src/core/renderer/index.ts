@@ -1,5 +1,5 @@
 import satori from 'satori'
-import type { CardData, HttpClient } from '../../types.js'
+import type { CardData, HttpClient, StorageProvider } from '../../types.js'
 import { resolveContentColors } from './colors.js'
 import { collectCardImageUrls, ImageLoader } from './images.js'
 import { buildCardLayout } from './layout.js'
@@ -11,11 +11,18 @@ export { renderQr } from './qr.js'
 
 export class CardRenderer {
   private readonly images: ImageLoader
-  constructor(http: HttpClient, private readonly options: RendererOptions) {
+  constructor(
+    private readonly http: HttpClient,
+    private readonly options: RendererOptions,
+    private readonly storage?: StorageProvider,
+  ) {
     this.images = new ImageLoader(http)
   }
   async render(card: CardData): Promise<Buffer> {
-    const [fonts, assets] = await Promise.all([loadBundledFonts(), this.images.loadMany(collectCardImageUrls(card))])
+    const [fonts, assets] = await Promise.all([
+      loadBundledFonts({ http: this.http, storage: this.storage }),
+      this.images.loadMany(collectCardImageUrls(card)),
+    ])
     const theme = resolveCardTheme(card, this.options, new Date(), await resolveContentColors(card, assets))
     const svg = await satori(buildCardLayout(card, theme, assets, this.options.showId), { width: theme.width, fonts })
     return renderSvgToPng(svg, theme.width)

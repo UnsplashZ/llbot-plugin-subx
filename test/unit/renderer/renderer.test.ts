@@ -1,4 +1,7 @@
-import { readFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { PNG } from 'pngjs'
 import { describe, expect, it, vi } from 'vitest'
 import { CardRenderer, formatText, renderQr } from '../../../src/core/renderer/index.js'
@@ -6,7 +9,7 @@ import { collectCardImageUrls, ImageLoader, inspectRasterImage } from '../../../
 import { buildCardLayout, type Element } from '../../../src/core/renderer/layout.js'
 import { iconUri, typeIconUri, verifyIconUri } from '../../../src/core/renderer/icons.js'
 import { isNightModeActive, resolveCardTheme } from '../../../src/core/renderer/theme.js'
-import { getBundledFontPaths, loadBundledFonts } from '../../../src/core/renderer/wasm.js'
+import { getBundledFontPaths, loadBundledFonts, type BundledFontSpec } from '../../../src/core/renderer/wasm.js'
 import type { CardData, HttpClient } from '../../../src/types.js'
 import { offlineHttp, options, primaryCards, webpFixtures } from '../../fixtures/renderer.js'
 
@@ -438,5 +441,52 @@ describe('bundled fonts and card output', () => {
     const png = PNG.sync.read(await renderQr('https://example.test/登录/123'))
     expect([png.width, png.height]).toEqual([360, 360])
     expect(Math.min(...png.data.subarray(0, 60 * png.width * 4))).toBeLessThan(50)
+  })
+  it('downloads and caches missing fonts with sha256 verification and mirror fallback', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'subx-fonts-'))
+    try {
+      const regularBytes = Buffer.from('fake-regular-font-bytes')
+      const boldBytes = Buffer.from('fake-bold-font-bytes')
+      const specs: BundledFontSpec[] = [
+        {
+          file: 'TestFont-Regular.ttf',
+          weight: 400,
+          sha256: createHash('sha256').update(regularBytes).digest('hex'),
+          urls: ['https://mirror-1.example/reg.ttf', 'https://mirror-2.example/reg.ttf'],
+        },
+        {
+          file: 'TestFont-Bold.ttf',
+          weight: 700,
+          sha256: createHash('sha256').update(boldBytes).digest('hex'),
+          urls: ['https://mirror-1.example/bold.ttf'],
+        },
+      ]
+      const calls: string[] = []
+      const http: HttpClient = {
+        async request(url) {
+          calls.push(url)
+          if (url === 'https://mirror-1.example/reg.ttf') {
+            return { status: 502, headers: {}, body: Buffer.alloc(0), url }
+          }
+          if (url === 'https://mirror-2.example/reg.ttf') {
+            return { status: 200, headers: {}, body: regularBytes, url }
+          }
+          return { status: 200, headers: {}, body: boldBytes, url }
+        },
+        async json() { throw new Error('unused') },
+        async text() { throw new Error('unused') },
+      }
+      const fonts = await loadBundledFonts({ http, cacheDir: dir, specs })
+      expect(fonts.map(f => f.weight)).toEqual([400, 700])
+      expect(calls).toEqual([
+        'https://mirror-1.example/reg.ttf',
+        'https://mirror-2.example/reg.ttf',
+        'https://mirror-1.example/bold.ttf',
+      ])
+      expect(await readFile(join(dir, 'TestFont-Regular.ttf'))).toEqual(regularBytes)
+      expect(await readFile(join(dir, 'TestFont-Bold.ttf'))).toEqual(boldBytes)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

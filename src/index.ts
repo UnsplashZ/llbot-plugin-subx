@@ -35,7 +35,7 @@ export function apply(ctx: Context, config: Config): void {
   const bili = new BiliClient(http, credentials, controller.signal)
   const auth = new BiliAuth(http, credentials, controller.signal)
   const external = new ExternalClient(http, { xiaohongshuCookie: config.platforms.xiaohongshuCookie, signal: controller.signal })
-  const renderer = new CardRenderer(http, config.rendering)
+  const renderer = new CardRenderer(http, config.rendering, ctx.storage)
   const store = new SubscriptionStore(ctx.storage)
   const cooldown = new LruCache<boolean>(5000, config.cacheDuration * 1000)
   const cards = new LruCache<CardData>(300, 30_000)
