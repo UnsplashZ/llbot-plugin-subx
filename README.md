@@ -1,6 +1,6 @@
 # SubX
 
-**SubX** 是 [LuckyLillia Bot（llbot）](https://github.com/LuckyLilliaDev/LuckyLilliaBot) 的多平台链接预览、媒体下载与 B 站订阅插件。支持在群聊或私聊中自动识别 B 站、抖音、小红书链接并生成高颜值预览卡片，内置原生 WebUI 配置页面。
+**SubX** 是基于原项目 [SubX-bot](https://github.com/UnsplashZ/SubX-bot) 精简适配而来的 [LuckyLillia Bot（llbot）](https://github.com/LuckyLilliaDev/LuckyLilliaBot) 多平台链接预览、媒体下载与 B 站订阅插件。相比独立部署版去除了外部浏览器（Puppeteer）等重型依赖，改用轻量级 Satori + resvg WASM 渲染与原生 llbot WebUI 管理，开箱即用。
 
 ## 核心功能
 
