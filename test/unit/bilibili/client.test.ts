@@ -121,6 +121,19 @@ describe('content API', () => {
       verifyType: type >= 0 ? type : undefined, level: 6, pendant: 'https://i0.hdslb.com/frame.png',
       decorationCard: 'https://i0.hdslb.com/decoration.png', fanNumber: '00123', fanColor: '#123456', vipLabel: '年度大会员', label: '说明' })
   })
+  it.each([
+    { fan: { num_desc: '000061', num_str: '0061', color: '#79c444' }, expected: '000061' },
+    { fan: { num_str: '0061', color: '#79c444' }, expected: '0061' },
+    { fan: { color: '#79c444' }, expected: '61' },
+  ])('preserves decoration serial formatting and color from the API: $expected', async ({ fan, expected }) => {
+    const post = dynamic('123')
+    const { client } = fixture({ [paths.detail]: () => ok({ item: { ...post, modules: { ...post.modules,
+      module_author: { ...owner, decoration_card: { card_url: cover, card_number: 61, fan } },
+    } } }) })
+    expect((await client.resolve(link('dynamic', '123'))).author).toMatchObject({
+      decorationCard: cover, fanNumber: expected, fanColor: '#79c444',
+    })
+  })
   it.each([['av15', 'aid', '15'], ['BV1ab411c7de', 'bvid', 'BV1ab411c7de']])('maps video %s and credential scope', async (id, param, expected) => {
     const { client, calls, signal } = fixture({ [paths.view]: () => ok({ title: '视频', desc: '简介', pic: cover, dimension: { width: 1920, height: 1080 }, owner, duration: 83, pubdate: 500, stat: { view: 75, like: 3 } }) })
     const card = await client.resolve(link('video', id))

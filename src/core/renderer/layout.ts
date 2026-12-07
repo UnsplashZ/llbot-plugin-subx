@@ -193,19 +193,23 @@ export function buildCardLayout(card: CardData, theme: CardTheme, assets: Map<st
     if (!data.author) return text(metadata(data), caption, 120, 'pub-time')
     const { decorationCard, fanColor, fanNumber } = data.author
     const decoration = resolve(decorationCard)
-    const decorationWidth = decoration ? Math.min(340, Math.round(96 * decoration.width / decoration.height)) : 0
+    const naturalWidth = decoration ? 96 * decoration.width / decoration.height : 0
+    // Keep the artwork and serial in the same coordinate system while reserving space for the author.
+    const decorationScale = decoration ? Math.min(1, contentWidth / 2 / naturalWidth) : 1
+    const decorationWidth = naturalWidth * decorationScale, decorationHeight = 96 * decorationScale
+    const serialColor = fanColor?.trim().replace(/^#([\da-f])([\da-f])([\da-f])$/i, '#$1$1$2$2$3$3')
     return box({ alignItems: 'center', justifyContent: 'space-between', gap: 18 }, [
       box({ alignItems: 'center', gap: 18, flex: 1, minWidth: 0 }, [avatar(data), column({ gap: 6, flex: 1, minWidth: 0 }, [
         authorName(data), text(metadata(data), caption, 120, 'pub-time'),
       ], 'author-info')]),
-      decoration ? box({ position: 'relative', height: 96, width: Math.max(decorationWidth, fanNumber ? 224 : 0),
-        flexShrink: 0, alignItems: 'center', justifyContent: 'flex-end' }, [
-        image(decoration.dataUri, decorationWidth, 96, 0,
+      decoration ? box({ position: 'relative', height: decorationHeight, width: decorationWidth,
+        flexShrink: 0 }, [
+        image(decoration.dataUri, decorationWidth, decorationHeight, 0,
           { objectFit: 'contain', filter: 'drop-shadow(0 2px 8px rgba(0,0,0,0.1))' }, 'decoration-card'),
-        fanNumber ? text(`No.${fanNumber}`, { position: 'absolute', top: 0, bottom: 0, left: 80, right: 8, alignItems: 'center',
-          justifyContent: 'flex-end', fontSize: 26, fontWeight: 700, color: normalizeHexColor(fanColor, theme.textColor),
-          whiteSpace: 'nowrap', overflow: 'hidden' }, 32, 'fan-number') : undefined,
-      ]) : undefined,
+        fanNumber ? text(`No.${fanNumber}`, { position: 'absolute', top: 0, bottom: 0, left: 80 * decorationScale, alignItems: 'center',
+          justifyContent: 'flex-start', fontSize: 26 * decorationScale, fontWeight: 700, lineHeight: 1,
+          color: normalizeHexColor(serialColor, '#555555'), whiteSpace: 'nowrap' }, 32, 'fan-number') : undefined,
+      ], 'decoration-card-wrapper') : undefined,
     ], 'author-header')
   }
   function pictures(data: CardData) {

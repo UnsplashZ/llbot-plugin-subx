@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PNG } from 'pngjs'
+import satori, { type SatoriNode } from 'satori'
 import { describe, expect, it, vi } from 'vitest'
 import { CardRenderer, formatText, renderQr } from '../../../src/core/renderer/index.js'
 import { formatTimestamp } from '../../../src/core/renderer/format.js'
@@ -17,6 +18,7 @@ import {
   isValidFontBytes,
   loadBundledFonts,
   loadSystemFonts,
+  renderSvgToPng,
   type BundledFontSpec,
 } from '../../../src/core/renderer/wasm.js'
 import type { CardData, HttpClient } from '../../../src/types.js'
@@ -40,6 +42,19 @@ async function layout(card: CardData, showId = true, night = false, overrides: P
   const theme = resolveCardTheme(card, { ...options, nightMode: night ? 'on' : 'off', ...overrides })
   const images = await new ImageLoader(offlineHttp).loadMany(collectCardImageUrls(card))
   return buildCardLayout(card, theme, images, showId)
+}
+
+function decoratedCard(width = 400): CardData {
+  const png = new PNG({ width, height: 96 })
+  for (let y = 0; y < png.height; y++) {
+    for (let x = 0; x < png.width; x++) {
+      png.data.set(x >= width - 96 ? [20, 160, 240, 255] : [241, 228, 203, 255], (y * width + x) * 4)
+    }
+  }
+  return { ...simple, type: 'dynamic', title: '', publishedAt: 1750000000, author: {
+    name: '作者名字', avatar: artwork.url, pendant: artwork.url, level: 6,
+    decorationCard: `data:image/png;base64,${PNG.sync.write(png).toString('base64')}`, fanNumber: '000061', fanColor: '#C000FF',
+  } }
 }
 
 describe('original card layout contracts', () => {
@@ -77,7 +92,7 @@ describe('original card layout contracts', () => {
     expect(words(find(tree, 'pub-time')[0])).toContain(' • 时长: 5:18')
     expect(words(find(tree, 'fan-number')[0])).toBe('No.00123')
     expect(find(tree, 'fan-number')[0].props.style.color).toBe('#112233')
-    expect(find(tree, 'fan-number')[0].props.style).toMatchObject({ top: 0, bottom: 0, left: 80, alignItems: 'center' })
+    expect(find(tree, 'fan-number')[0].props.style).toMatchObject({ top: 0, bottom: 0, left: 80, alignItems: 'center', justifyContent: 'flex-start', lineHeight: 1 })
     expect(find(tree, 'decoration-card')[0].props.style).toMatchObject({ height: 96, objectFit: 'contain', filter: 'drop-shadow(0 2px 8px rgba(0,0,0,0.1))' })
     expect(words(tree)).not.toContain('认证')
     const plain = await layout({ ...card, author: { ...card.author!, pendant: undefined, verifyType: 1 } })
@@ -85,6 +100,82 @@ describe('original card layout contracts', () => {
     expect(find(plain, 'avatar')[0].props.style).toMatchObject({ width: 96, height: 96 })
     expect(find(plain, 'verify-badge')[0].props.style).toMatchObject({ width: 32, height: 32, right: -2, bottom: -2 })
     expect(Buffer.from(find(plain, 'verify-badge')[0].props.src!.split(',')[1], 'base64').toString()).toContain('#4AC7FF')
+  })
+  it.each(['dynamic', 'article', 'opus'] as const)('anchors the %s serial to the artwork at its natural 96px height', async type => {
+    const tree = await layout({ ...decoratedCard(), type })
+    expect(find(tree, 'decoration-card-wrapper')[0].props.style).toMatchObject({ position: 'relative', width: 400, height: 96, flexShrink: 0 })
+    expect(find(tree, 'decoration-card')[0].props.style).toMatchObject({ width: 400, height: 96, objectFit: 'contain' })
+    const serial = find(tree, 'fan-number')[0]
+    expect(words(serial)).toBe('No.000061')
+    expect(serial.props.style).toMatchObject({ left: 80, top: 0, bottom: 0, alignItems: 'center', justifyContent: 'flex-start',
+      fontSize: 26, fontWeight: 700, lineHeight: 1, whiteSpace: 'nowrap', color: '#C000FF' })
+    expect(serial.props.style.right).toBeUndefined()
+    expect(serial.props.style.overflow).toBeUndefined()
+  })
+  it.each(['000061', undefined])('keeps a narrow decoration wrapper aligned to its image with serial %s', async fanNumber => {
+    const card = decoratedCard(160)
+    const tree = await layout({ ...card, author: { ...card.author!, fanNumber } })
+    expect(find(tree, 'decoration-card-wrapper')[0].props.style).toMatchObject({ width: 160, height: 96 })
+    expect(find(tree, 'decoration-card')[0].props.style).toMatchObject({ width: 160, height: 96 })
+    expect(find(tree, 'fan-number')).toHaveLength(fanNumber ? 1 : 0)
+  })
+  it.each([
+    { fanColor: ' #8a3 ', expected: '#88AA33' }, { fanColor: '#f00', expected: '#FF0000' },
+    { fanColor: '#79c444', expected: '#79C444' }, { fanColor: undefined, expected: '#555555' },
+    { fanColor: 'invalid', expected: '#555555' },
+  ])('preserves the API serial color or the reference fallback: $fanColor', async ({ fanColor, expected }) => {
+    const card = decoratedCard()
+    for (const night of [false, true]) {
+      const tree = await layout({ ...card, author: { ...card.author!, fanColor } }, true, night)
+      expect(find(tree, 'fan-number')[0].props.style.color).toBe(expected)
+    }
+  })
+  it('omits the serial when the decoration image cannot be loaded', async () => {
+    const card = decoratedCard()
+    const tree = await layout({ ...card, author: { ...card.author!, decorationCard: 'data:image/png;base64,AAAA' } })
+    expect(find(tree, 'decoration-card-wrapper')).toHaveLength(0)
+    expect(find(tree, 'fan-number')).toHaveLength(0)
+  })
+  it.each([
+    { width: 400, expectedWidth: 400, expectedHeight: 96, scale: 1 },
+    { width: 1200, expectedWidth: 497, expectedHeight: 39.76, scale: 497 / 1200 },
+  ])('renders serial pixels in the blank area and preserves author space for a $width px decoration', async ({ width, expectedWidth, expectedHeight, scale }) => {
+    const tree = await layout(decoratedCard(width))
+    const detected = new Map<string, SatoriNode>()
+    const svg = await satori(tree, { width: 1100, fonts: await loadBundledFonts(), onNodeDetected(node) {
+      if (node.props['data-layout']) detected.set(node.props['data-layout'], node)
+    } })
+    const card = detected.get('decoration-card')!, wrapper = detected.get('decoration-card-wrapper')!
+    const serial = detected.get('fan-number')!, info = detected.get('author-info')!, header = detected.get('author-header')!
+    expect(card.width).toBeCloseTo(expectedWidth, 0)
+    expect(card.height).toBeCloseTo(expectedHeight, 0)
+    expect(wrapper.left).toBe(card.left)
+    expect(wrapper.width).toBe(card.width)
+    expect(serial.left - card.left).toBeCloseTo(80 * scale, 0)
+    expect(serial.top).toBe(card.top)
+    expect(serial.height).toBe(card.height)
+    expect(info.width).toBeGreaterThan(300)
+    expect(info.left + info.width).toBeLessThanOrEqual(card.left - 18)
+    expect(card.left + card.width).toBeLessThanOrEqual(header.left + header.width)
+    for (const role of ['author-name', 'pub-time']) {
+      const node = detected.get(role)!
+      expect(node.left + node.width).toBeLessThanOrEqual(card.left - 18)
+    }
+    const png = PNG.sync.read(await renderSvgToPng(svg, 1100))
+    const pixels: { x: number; y: number }[] = []
+    for (let y = 0; y < png.height; y++) {
+      for (let x = 0; x < png.width; x++) {
+        const i = (y * png.width + x) * 4
+        if (png.data[i] === 192 && png.data[i + 1] === 0 && png.data[i + 2] === 255 && png.data[i + 3] === 255) pixels.push({ x, y })
+      }
+    }
+    expect(pixels.length).toBeGreaterThan(20)
+    const left = Math.min(...pixels.map(p => p.x)), right = Math.max(...pixels.map(p => p.x))
+    const top = Math.min(...pixels.map(p => p.y)), bottom = Math.max(...pixels.map(p => p.y))
+    expect(left - card.left).toBeGreaterThanOrEqual(80 * scale - 1)
+    expect(left - card.left).toBeLessThan(80 * scale + 4)
+    expect(right).toBeLessThan(card.left + card.width - 96 * scale)
+    expect(Math.abs((top + bottom) / 2 - (card.top + card.height / 2))).toBeLessThan(4)
   })
   it('centers the profile, keeps UID profile-only and displays VIP and compact statistics', async () => {
     const card: CardData = { ...primaryCards[5], author: { ...primaryCards[5].author!, level: 5, vipLabel: '年度大会员' } }
