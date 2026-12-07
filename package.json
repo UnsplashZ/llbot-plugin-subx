@@ -1,6 +1,6 @@
 {
   "name": "llbot-plugin-subx",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "SubX link previews and Bilibili subscriptions for LuckyLillia Bot",
   "author": "UnsplashZ",
   "license": "MIT",
@@ -27,9 +27,23 @@
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
-  "exports": { ".": { "types": "./lib/index.d.ts", "default": "./lib/index.js" }, "./package.json": "./package.json" },
-  "files": ["lib", "assets/fonts/OFL.txt", "assets/fonts/README.md", "README.md", "LICENSE"],
-  "engines": { "node": ">=22.15" },
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "assets/fonts/OFL.txt",
+    "assets/fonts/README.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.15"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -45,7 +59,9 @@
     "qrcode-generator": "^2.0.4",
     "satori": "^0.18.3"
   },
-  "peerDependencies": { "@luckylillia-dev/plugin-sdk": "^1.0.1" },
+  "peerDependencies": {
+    "@luckylillia-dev/plugin-sdk": "^1.0.1"
+  },
   "devDependencies": {
     "@luckylillia-dev/plugin-sdk": "npm:@luckylillia/plugin-sdk@^1.0.1",
     "@types/node": "^24.0.0",
@@ -55,11 +71,25 @@
     "@types/pngjs": "^6.0.5"
   },
   "llbot": {
-    "title": { "zh": "SubX 解析与订阅", "en": "SubX" },
+    "title": {
+      "zh": "SubX 解析与订阅",
+      "en": "SubX"
+    },
     "description": "B站、抖音与小红书卡片预览，扫码登录与定时订阅推送",
     "category": "chat",
     "icon": "sparkles",
     "details": "README.md",
-    "service": { "required": ["bots", "commands", "http", "timer"] }
+    "webui": "lib/webui/index.js",
+    "service": {
+      "required": [
+        "bots",
+        "commands",
+        "http",
+        "timer"
+      ],
+      "optional": [
+        "webuiServer"
+      ]
+    }
   }
 }

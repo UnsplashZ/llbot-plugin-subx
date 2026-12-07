@@ -108,64 +108,69 @@ function normalizeMarkdownLinks(text: string): string {
   )
 }
 
-function extractJsonCardUrls(rawText: string): string[] {
-  const trimmed = rawText.trim()
-  const candidates: string[] = []
-  const jsonBlocks: string[] = []
-
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-    jsonBlocks.push(trimmed)
-  } else {
-    const cqJsonRegex = /\[CQ:json,data=([^\]]+)\]/g
-    for (const match of rawText.matchAll(cqJsonRegex)) {
-      const decoded = match[1]
-        .replace(/&#44;/g, ',')
-        .replace(/&#91;/g, '[')
-        .replace(/&#93;/g, ']')
-        .replace(/&amp;/g, '&')
-      jsonBlocks.push(decoded)
-    }
-    if (jsonBlocks.length === 0 && rawText.includes('"meta"') && rawText.includes('{')) {
-      const firstBrace = rawText.indexOf('{')
-      const lastBrace = rawText.lastIndexOf('}')
-      if (firstBrace >= 0 && lastBrace > firstBrace) {
-        jsonBlocks.push(rawText.slice(firstBrace, lastBrace + 1))
-      }
-    }
+function jsonCardUrls(block: string): string[] {
+  let data: unknown
+  try {
+    data = JSON.parse(block)
+  } catch {
+    return []
   }
+  const asRecord = (value: unknown) => (value && typeof value === 'object' ? value : {}) as Record<string, unknown>
+  const card = asRecord(data)
+  const meta = asRecord(card.meta)
+  const detail1 = asRecord(meta.detail_1)
+  const detail = asRecord(meta.detail)
+  const news = asRecord(meta.news)
+  return [detail1.qqdocurl, detail1.url, news.jumpUrl, detail.qqdocurl, detail.url, card.prompt, detail1.preview, card.url]
+    .filter((value): value is string => typeof value === 'string' && !!value.trim())
+    .map(value => unescapeCommonUrlArtifacts(value.trim()))
+}
 
-  for (const block of jsonBlocks) {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(block)
-    } catch {
+function extractJsonCardUrls(rawText: string): { urls: string[]; plainText: string } {
+  const cqJson = /\[CQ:json,data=([^\]]+)\]/g
+  const input = rawText.replace(cqJson, (_match, data: string) => data
+    .replace(/&#44;/g, ',')
+    .replace(/&#91;/g, '[')
+    .replace(/&#93;/g, ']')
+    .replace(/&amp;/g, '&'))
+  const urls: string[] = []
+  let hasPlainText = false
+  let start = 0
+  let cursor = 0
+  let depth = 0
+  let quoted = false
+
+  for (let i = 0; i < input.length; i++) {
+    const char = input[i]
+    if (depth === 0) {
+      if (char === '{') {
+        start = i
+        depth = 1
+      }
       continue
     }
-    if (!parsed || typeof parsed !== 'object') continue
-    const data = parsed as Record<string, unknown>
-    const meta = (data.meta && typeof data.meta === 'object' ? data.meta : {}) as Record<string, unknown>
-    const detail1 = (meta.detail_1 && typeof meta.detail_1 === 'object' ? meta.detail_1 : {}) as Record<string, unknown>
-    const detail = (meta.detail && typeof meta.detail === 'object' ? meta.detail : {}) as Record<string, unknown>
-    const news = (meta.news && typeof meta.news === 'object' ? meta.news : {}) as Record<string, unknown>
+    if (quoted && char === '\\') {
+      i++
+      continue
+    }
+    if (char === '"') quoted = !quoted
+    if (quoted) continue
+    if (char === '{') depth++
+    if (char !== '}') continue
+    depth--
+    if (depth !== 0) continue
 
-    const rawUrls = [
-      detail1.qqdocurl,
-      detail1.url,
-      news.jumpUrl,
-      detail.qqdocurl,
-      detail.url,
-      data.prompt,
-      detail1.preview,
-      data.url,
-    ]
-    for (const item of rawUrls) {
-      if (typeof item === 'string' && item.trim()) {
-        candidates.push(unescapeCommonUrlArtifacts(item.trim()))
-      }
+    const cardUrls = jsonCardUrls(input.slice(start, i + 1))
+    if (cardUrls.length) {
+      urls.push(...cardUrls)
+      if (input.slice(cursor, start).trim()) hasPlainText = true
+      cursor = i + 1
     }
   }
-
-  return candidates
+  if (!urls.length) return { urls, plainText: rawText }
+  // Mixed messages have historically also been scanned as text outside CQ segments.
+  const plainText = hasPlainText || input.slice(cursor).trim() ? rawText.replace(cqJson, ' ') : ''
+  return { urls, plainText }
 }
 
 function makeDescriptor(
@@ -177,6 +182,13 @@ function makeDescriptor(
 ): LinkDescriptor {
   const key = keyOverride ?? `${type}:${id}`
   return { type, id, url, key, meta }
+}
+
+function keepPreferredDescriptor(descriptors: Map<string, LinkDescriptor>, candidate: LinkDescriptor): void {
+  const existing = descriptors.get(candidate.key)
+  if (!existing || (candidate.type === 'xhs_note' && candidate.meta.xsec_token && !existing.meta.xsec_token)) {
+    descriptors.set(candidate.key, candidate)
+  }
 }
 
 function parseXhsDirectUrl(parsed: URL, depth = 0): LinkDescriptor | null {
@@ -633,23 +645,9 @@ export class LinkResolver {
     if (!content || typeof content !== 'string') return []
     const bounded = content.length > MAX_MESSAGE_LENGTH ? content.slice(0, MAX_MESSAGE_LENGTH) : content
 
-    const jsonUrls = extractJsonCardUrls(bounded)
-    let plainText = bounded
-    if (jsonUrls.length) {
-      plainText = bounded.trim().startsWith('{') && bounded.trim().endsWith('}')
-        ? '' : bounded.replace(/\[CQ:json,data=[^\]]+\]/g, ' ')
-    }
-    const normalizedText = normalizeMarkdownLinks(unescapeCommonUrlArtifacts([...jsonUrls, plainText].join(' ')))
-
-    const descriptors: LinkDescriptor[] = []
-    const seenKeys = new Set<string>()
-
-    const append = (descriptor: LinkDescriptor | null) => {
-      if (!descriptor) return
-      if (seenKeys.has(descriptor.key)) return
-      seenKeys.add(descriptor.key)
-      descriptors.push(descriptor)
-    }
+    const { urls, plainText } = extractJsonCardUrls(bounded)
+    const normalizedText = normalizeMarkdownLinks(unescapeCommonUrlArtifacts([...urls, plainText].join(' ')))
+    const descriptors = new Map<string, LinkDescriptor>()
 
     const candidateUrls = extractCandidateUrls(normalizedText)
 
@@ -657,9 +655,9 @@ export class LinkResolver {
       if (this.isIgnoredUrl(url)) continue
       const parsed = parseUrlToDescriptor(url)
       if (parsed) {
-        append(parsed)
+        keepPreferredDescriptor(descriptors, parsed)
       } else if (this.options.probeUnknownUrls && !isKnownPlatformUrl(url) && this.shouldProbeUrl(url)) {
-        append(makeDescriptor('unknown', url, url, {}, `unknown:${url}`))
+        keepPreferredDescriptor(descriptors, makeDescriptor('unknown', url, url, {}, `unknown:${url}`))
       }
     }
 
@@ -667,10 +665,10 @@ export class LinkResolver {
     // so evil hosts like https://evil-bilibili.com/video/BV1xx do NOT leak plain BV IDs.
     const textWithoutUrls = normalizedText.replace(URL_PATTERN, ' ')
     for (const plain of extractPlainTokenDescriptors(textWithoutUrls)) {
-      if (!this.isIgnoredUrl(plain.url)) append(plain)
+      if (!this.isIgnoredUrl(plain.url)) keepPreferredDescriptor(descriptors, plain)
     }
 
-    return descriptors
+    return [...descriptors.values()]
   }
 
   async resolve(link: LinkDescriptor, signal?: AbortSignal): Promise<LinkDescriptor | null> {
@@ -714,7 +712,7 @@ export class LinkResolver {
 
     for (const item of extracted) {
       if (isResolvedType(item.type)) {
-        if (!resolvedMap.has(item.key)) resolvedMap.set(item.key, item)
+        keepPreferredDescriptor(resolvedMap, item)
       } else if (toProbe.length < this.maxUrlsPerMessage) {
         toProbe.push(item)
       }
@@ -741,9 +739,7 @@ export class LinkResolver {
 
     if (signal?.aborted) return []
     for (const item of probeResults) {
-      if (item && !resolvedMap.has(item.key)) {
-        resolvedMap.set(item.key, item)
-      }
+      if (item) keepPreferredDescriptor(resolvedMap, item)
     }
 
     return Array.from(resolvedMap.values())

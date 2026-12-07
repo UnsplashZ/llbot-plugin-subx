@@ -4,6 +4,7 @@ import type { StorageProvider, SubscriptionEvent, SubscriptionFeed } from '../..
 
 export interface SubscriptionTarget { botId: string; channelId: string }
 export interface SubscriptionSource { kind: 'user' | 'bangumi'; id: string; label: string }
+export interface PendingEvent extends SubscriptionEvent { failures?: number; retryAt?: number }
 export interface SubscriptionRecord {
   key: string
   generation: string
@@ -12,15 +13,23 @@ export interface SubscriptionRecord {
   initialized: boolean
   cursors: Record<string, string>
   delivered: string[]
-  pending: SubscriptionEvent[]
+  pending: PendingEvent[]
+  pendingVideos?: PendingEvent[]
 }
 interface State { version: 1; records: Record<string, SubscriptionRecord> }
+const maxFailures = 5
 
 export function subscriptionKey(target: SubscriptionTarget, source: Pick<SubscriptionSource, 'kind' | 'id'>): string {
   return JSON.stringify([target.botId, target.channelId, source.kind, source.id])
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null && !Array.isArray(value) }
+function pendingEvents(value: unknown): boolean {
+  return Array.isArray(value) && value.every(event => isRecord(event) && typeof event.key === 'string' && typeof event.cursor === 'string'
+    && (event.failures === undefined || typeof event.failures === 'number' && Number.isInteger(event.failures) && event.failures >= 0 && event.failures < maxFailures)
+    && (event.retryAt === undefined || typeof event.retryAt === 'number' && Number.isSafeInteger(event.retryAt) && event.retryAt >= 0)
+    && isRecord(event.card) && typeof event.card.type === 'string' && typeof event.card.id === 'string' && typeof event.card.title === 'string' && typeof event.card.url === 'string')
+}
 function valid(value: unknown): value is State {
   if (!isRecord(value) || value.version !== 1 || !isRecord(value.records)) return false
   return Object.entries(value.records).every(([key, record]) => {
@@ -31,8 +40,7 @@ function valid(value: unknown): value is State {
     if (subscriptionKey(record.target as unknown as SubscriptionTarget, record.source as unknown as SubscriptionSource) !== key) return false
     if (!Object.values(record.cursors).every(cursor => typeof cursor === 'string')) return false
     if (!Array.isArray(record.delivered) || !record.delivered.every(item => typeof item === 'string')) return false
-    return Array.isArray(record.pending) && record.pending.every(event => isRecord(event) && typeof event.key === 'string' && typeof event.cursor === 'string'
-      && isRecord(event.card) && typeof event.card.type === 'string' && typeof event.card.id === 'string' && typeof event.card.title === 'string' && typeof event.card.url === 'string')
+    return pendingEvents(record.pending) && (record.pendingVideos === undefined || pendingEvents(record.pendingVideos))
   })
 }
 
@@ -83,12 +91,41 @@ export class SubscriptionStore {
     return current?.generation === record.generation ? current : undefined
   }
 
-  async delivered(record: SubscriptionRecord, event: SubscriptionEvent): Promise<void> {
+  async delivered(record: SubscriptionRecord, event: SubscriptionEvent, queueVideo = false): Promise<void> {
     await this.store.update(state => {
       const current = state.records[record.key]
       if (!current || current.generation !== record.generation) return
       current.pending = current.pending.filter(item => item.key !== event.key)
       current.delivered = [...current.delivered.filter(key => key !== event.key), event.key].slice(-512)
+      if (queueVideo) {
+        const pending = current.pendingVideos ??= []
+        if (!pending.some(item => item.key === event.key)) {
+          const { failures: _failures, retryAt: _retryAt, ...video } = event as PendingEvent
+          pending.push(video)
+        }
+      }
+    })
+  }
+
+  async settleDelivery(record: SubscriptionRecord, event: SubscriptionEvent, queue: 'pending' | 'pendingVideos', retryAtFrom?: number): Promise<'removed' | 'retry' | undefined> {
+    return this.store.update(state => {
+      const current = state.records[record.key]
+      if (!current || current.generation !== record.generation) return
+      const pending = current[queue]
+      const index = pending?.findIndex(item => item.key === event.key) ?? -1
+      if (!pending || index < 0) return
+      const item = pending[index]
+      if (retryAtFrom !== undefined) {
+        const failures = (item.failures ?? 0) + 1
+        if (failures < maxFailures) {
+          item.failures = failures
+          item.retryAt = retryAtFrom + 15_000 * 2 ** (failures - 1)
+          return 'retry'
+        }
+      }
+      pending.splice(index, 1)
+      if (queue === 'pending') current.delivered = [...current.delivered, event.key].slice(-512)
+      return 'removed'
     })
   }
 

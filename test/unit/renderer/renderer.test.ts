@@ -1,15 +1,24 @@
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PNG } from 'pngjs'
 import { describe, expect, it, vi } from 'vitest'
 import { CardRenderer, formatText, renderQr } from '../../../src/core/renderer/index.js'
+import { formatTimestamp } from '../../../src/core/renderer/format.js'
 import { collectCardImageUrls, ImageLoader, inspectRasterImage } from '../../../src/core/renderer/images.js'
 import { buildCardLayout, type Element } from '../../../src/core/renderer/layout.js'
 import { iconUri, typeIconUri, verifyIconUri } from '../../../src/core/renderer/icons.js'
-import { isNightModeActive, resolveCardTheme } from '../../../src/core/renderer/theme.js'
-import { getBundledFontPaths, loadBundledFonts, type BundledFontSpec } from '../../../src/core/renderer/wasm.js'
+import { isNightModeActive, resolveCardTheme, type RendererOptions } from '../../../src/core/renderer/theme.js'
+import {
+  FONT_SPECS,
+  MISANS_FONT_SPECS,
+  getBundledFontPaths,
+  isValidFontBytes,
+  loadBundledFonts,
+  loadSystemFonts,
+  type BundledFontSpec,
+} from '../../../src/core/renderer/wasm.js'
 import type { CardData, HttpClient } from '../../../src/types.js'
 import { offlineHttp, options, primaryCards, webpFixtures } from '../../fixtures/renderer.js'
 
@@ -27,8 +36,8 @@ function find(element: Element, role: string): Element[] {
 function words(element: Element): string {
   return (element.props.children ?? []).map(child => typeof child === 'string' ? child : words(child)).join('')
 }
-async function layout(card: CardData, showId = true, night = false): Promise<Element> {
-  const theme = resolveCardTheme(card, { ...options, nightMode: night ? 'on' : 'off' })
+async function layout(card: CardData, showId = true, night = false, overrides: Partial<RendererOptions> = {}): Promise<Element> {
+  const theme = resolveCardTheme(card, { ...options, nightMode: night ? 'on' : 'off', ...overrides })
   const images = await new ImageLoader(offlineHttp).loadMany(collectCardImageUrls(card))
   return buildCardLayout(card, theme, images, showId)
 }
@@ -259,6 +268,183 @@ describe('Shanghai theme clock', () => {
   it.each([['11:59', false], ['12:00', true], ['16:00', true], ['22:59', true], ['23:00', false]])('uses UTC %s at an overnight boundary', (utc, night) => {
     expect(isNightModeActive({ ...options, nightMode: 'timed' }, new Date(`2026-12-03T${utc}:00Z`))).toBe(night)
   })
+  it.each(['00:00', '10:00', '12:00'])('keeps timed night mode on all day at UTC %s when the endpoints match', utc => {
+    expect(isNightModeActive({ ...options, nightMode: 'timed', nightStart: '20:00', nightEnd: '20:00' }, new Date(`2026-12-03T${utc}:00Z`))).toBe(true)
+  })
+})
+
+describe('card parity layouts', () => {
+  const vote: NonNullable<CardData['vote']> = { title: '选路线', desc: '可多选的山路', choiceCnt: 2, joinNum: 10,
+    options: [{ desc: '北线', image: artwork.url, count: 9 }, { desc: '南线', count: 6 }] }
+  const embedded: NonNullable<CardData['embeddedCards']> = (['video', 'bangumi', 'live', 'article', 'common', 'generic', 'link_card'] as const)
+    .map(kind => ({ kind, title: `资源 ${kind}`, cover: artwork.url, subtitle: '山间影像', desc: '资源介绍', badge: '推荐', stats: [{ label: '播放', value: 43 }] }))
+
+  it.each([false, true])('wraps structured title and body with inline images and icons with night=%s', async night => {
+    const types = ['link', 'bv', 'vote', 'lottery', 'goods'] as const
+    const card: CardData = { ...simple, type: 'opus', description: '旧正文',
+      titleRichText: [{ type: 'text', text: '标题' }, { type: 'emoji', text: '[微笑]', emojiUrl: artwork.url }],
+      richText: [{ type: 'text', text: '正文 ' }, { type: 'emoji', text: '[微笑]', emojiUrl: artwork.url },
+        { type: 'emoji', text: '[缺失]', emojiUrl: 'data:image/png;base64,AAAA' },
+        { type: 'topic', text: '#山野#' }, { type: 'at', text: '@林间' }, ...types.map(type => ({ type, text: ` ${type} ` }))] }
+    const tree = await layout(card, true, night)
+    expect(find(tree, 'rich-emoji').map(node => node.props.style.width)).toEqual([42, 30])
+    expect(words(tree)).toContain('[缺失]')
+    expect(words(tree)).not.toMatch(/旧正文|\[微笑\]/)
+    for (const role of ['rich-topic', 'rich-at', ...types.map(type => `rich-${type}`)]) {
+      expect(find(tree, role)[0].props.style.color).toBe(night ? '#4FC3F7' : '#00A1D6')
+    }
+    for (const type of types) expect(find(tree, `rich-icon-${type}`)).toHaveLength(1)
+    const fallback = await layout({ ...simple, description: '@林间 https://example.test/a' }, true, night)
+    expect(find(fallback, 'rich-at')).toHaveLength(1)
+    expect(find(fallback, 'rich-icon-link')).toHaveLength(1)
+  })
+
+  it('collects all component artwork recursively and fetches shared remote assets once', async () => {
+    const base = 'https://example.test/'
+    const fields = ['avatar', 'pendant', 'decoration', 'plate', 'cover', 'gallery', 'poster', 'emoji', 'title-emoji', 'choice', 'embedded', 'section']
+    const assetsFor = (id: string): CardData => {
+      const url = (key: string) => `${base}${id}/${key}.png`
+      return { ...simple, id, author: { name: '作者', avatar: url('avatar'), pendant: url('pendant'), decorationCard: url('decoration'), nameplate: url('plate') },
+        cover: { url: url('cover') }, images: [{ url: url('gallery') }], media: [{ type: 'video', poster: url('poster'), url: `${base}video.mp4` }],
+        richText: [{ type: 'emoji', text: '[微笑]', emojiUrl: url('emoji') }], titleRichText: [{ type: 'emoji', text: '[星星]', emojiUrl: url('title-emoji') }],
+        vote: { options: [{ desc: '路线', image: url('choice') }] }, embeddedCards: [{ kind: 'video', title: '视频', cover: url('embedded') }],
+        sections: [{ title: 'UP 主', count: 1, items: [{ id: '1', title: '林间', avatar: url('section') }] }] }
+    }
+    const card = { ...assetsFor('root'), latestDynamic: assetsFor('latest'), original: { ...assetsFor('orig'), original: assetsFor('nested') } }
+    const urls = ['root', 'latest', 'orig', 'nested'].flatMap(id => fields.map(field => `${base}${id}/${field}.png`))
+    expect(collectCardImageUrls(card).sort()).toEqual(urls.sort())
+    const request = vi.fn<HttpClient['request']>().mockImplementation(async url => ({ url, status: 200, headers: new Headers(), body: Buffer.from(artwork.url.split(',')[1], 'base64') }))
+    const loader = new ImageLoader({ ...offlineHttp, request })
+    const [first, second] = await Promise.all([loader.loadMany(urls), loader.loadMany(urls)])
+    expect(first).toEqual(second)
+    expect(first.size).toBe(urls.length)
+    await loader.loadMany(urls)
+    expect(request).toHaveBeenCalledTimes(urls.length)
+  })
+
+  it('renders vote totals, result fills and all resource kinds in both the original and the main dynamic', async () => {
+    const original: CardData = { ...simple, type: 'article', isArticleOrig: true, description: '转发专栏摘要。', richText: [{ type: 'topic', text: '#转发专栏#' }],
+      cover: artwork, images: [artwork], vote, embeddedCards: embedded }
+    const card: CardData = { ...simple, type: 'dynamic', vote, embeddedCards: embedded, original }
+    const tree = await layout(card)
+    expect(find(tree, 'vote-card')).toHaveLength(2)
+    expect(find(tree, 'vote-option-image')).toHaveLength(2)
+    expect(find(tree, 'vote-progress').map(node => node.props.style.width)).toEqual(['60%', '40%', '60%', '40%'])
+    expect(words(find(tree, 'vote-footer')[0])).toContain('10 人参与 · 多选 · 最多选 2 项')
+    expect(find(tree, 'embedded-card')).toHaveLength(14)
+    for (const role of ['resource-cover', 'resource-badge', 'resource-subtitle', 'resource-description', 'resource-stats']) expect(find(tree, role)).toHaveLength(14)
+    const quote = find(tree, 'orig-article')[0]
+    expect(find(quote, 'cover')[0].props.style).toMatchObject({ width: 260, height: 146 })
+    expect(find(quote, 'gallery')).toHaveLength(0)
+    expect(find(quote, 'article-excerpt')[0].props.style).toMatchObject({ display: 'block', lineClamp: 3, overflow: 'hidden' })
+    expect(words(quote)).toContain('#转发专栏#')
+    expect(formatText(card)).toContain('投票 · 选路线 · 可多选的山路 · 10 人参与')
+    expect(formatText(card)).toContain('转发原内容 · 中文预览 · #转发专栏#')
+  })
+
+  it('limits article excerpts to three lines in the rendered PNG with either plain or rich text', async () => {
+    const base: CardData = { ...simple, type: 'article', cover: artwork, images: [artwork, artwork] }
+    const intro = '沿着山路去看海。\n晨雾从河岸升起。\n今天的风从山谷吹来。'
+    const long = `${intro}\n${'更多不该完整显示的正文。\n'.repeat(8)}`
+    for (const rich of [false, true]) {
+      const article = (body: string): CardData => rich ? { ...base, richText: [{ type: 'emoji', text: '[微笑]', emojiUrl: artwork.url }, { type: 'text', text: body }] }
+        : { ...base, description: body }
+      const shortPng = PNG.sync.read(await renderer.render(article(intro)))
+      const longPng = PNG.sync.read(await renderer.render(article(long)))
+      expect(Math.abs(shortPng.height - longPng.height)).toBeLessThanOrEqual(1)
+    }
+    const tree = await layout({ ...base, description: long })
+    expect(find(tree, 'cover')).toHaveLength(1)
+    expect(find(tree, 'cover')[0].props.style.height).toBe(559)
+  })
+
+  it('adds the profile medal, fourth statistic and compact attachments to the latest dynamic', async () => {
+    const latestDynamic: CardData = { ...simple, type: 'dynamic', title: '', richText: [{ type: 'text', text: '刚刚发的动态' },
+      { type: 'emoji', text: '[微笑]', emojiUrl: artwork.url }], vote,
+      images: [1, 2, 3, 4].map(index => ({ ...artwork, url: artwork.url.replace(',', `,${' '.repeat(index)}`) })),
+      embeddedCards: embedded.filter(resource => resource.kind === 'article') }
+    const user: CardData = { ...primaryCards[5], author: { name: '作者', nameplate: artwork.url, medalName: '小山', medalLevel: 12 },
+      stats: [...primaryCards[5].stats!, { label: '播放', value: 62000 }], latestDynamic }
+    const tree = await layout(user)
+    expect(find(tree, 'nameplate')[0].type).toBe('img')
+    expect(words(find(tree, 'medal-badge')[0])).toBe('小山Lv12')
+    expect(words(find(tree, 'user-stats')[0])).toContain('6.2万播放')
+    expect(find(tree, 'grid-image')).toHaveLength(3)
+    expect(find(tree, 'vote-summary')).toHaveLength(1)
+    expect(find(tree, 'vote-option')).toHaveLength(0)
+    expect(find(tree, 'resource-title')).toHaveLength(1)
+    expect(words(find(tree, 'latest-dynamic')[0])).toContain('最近动态刚刚发的动态')
+    const video = await layout({ ...user, latestDynamic: { ...latestDynamic, embeddedCards: embedded.slice(0, 1) } })
+    expect(find(video, 'grid-image')).toHaveLength(0)
+    expect(words(find(video, 'cover-badge')[0])).toBe('视频')
+    expect(formatText(user)).toContain('最近动态 · 刚刚发的动态[微笑]')
+  })
+
+  it('renders every subscription in two columns and supports help groups with legacy list fallback', async () => {
+    const users = Array.from({ length: 14 }, (_, i) => ({ id: String(i), title: `用户 ${i}`, avatar: artwork.url, verifyType: 0 as const,
+      description: `UID ${i} · 待重试` }))
+    const card: CardData = { ...simple, type: 'subscriptionList', items: [{ id: 'old', title: '旧数据' }], sections: [
+      { title: 'UP 主', count: users.length, items: users }, { title: '番剧', count: 1, items: [{ id: '773', title: '山行', badge: '连载中', description: 'ss773' }] },
+    ] }
+    const tree = await layout(card)
+    expect(find(tree, 'section-item')).toHaveLength(15)
+    expect(find(tree, 'verify-badge')).toHaveLength(14)
+    expect(find(tree, 'section-item')[0].props.style.width).toBe(490)
+    expect(find(tree, 'section-item-id').map(words)).toContain('ID: 773')
+    expect(find(tree, 'section-item-id').map(words)).toContain('UID: 13')
+    const hidden = await layout(card, false)
+    expect(words(hidden)).not.toMatch(/UID|773/)
+    expect(words(hidden)).toContain('待重试')
+    expect(words(tree)).not.toContain('旧数据')
+    expect(words(await layout({ ...card, sections: undefined }))).toContain('旧数据')
+    expect(formatText(card)).toMatch(/UP 主（14）[\s\S]*用户 13[\s\S]*番剧（1）/)
+    const help: CardData = { ...simple, type: 'help', sections: [{ title: '订阅命令', count: 1,
+      items: [{ id: 'sub', title: '/订阅 UP', description: '关注 UP 主的动态' }] }] }
+    expect(words(await layout(help))).toContain('订阅命令/订阅 UP关注 UP 主的动态')
+    expect(formatText(help)).toContain('/订阅 UP · 关注 UP 主的动态')
+  })
+
+  it('uses type overrides, charging and multipart labels and canonical live room IDs', async () => {
+    const card: CardData = { ...primaryCards[0], type: 'interactive_video', isCharging: true,
+      pages: [{ page: 1, cid: 5, part: '第一节' }, { page: 2, cid: 6, part: '第二节' }] }
+    const tree = await layout(card)
+    expect(words(find(tree, 'type-badge')[0])).toBe('充电互动视频')
+    expect(words(find(tree, 'page-count')[0])).toBe('共 2 P')
+    expect(find(await layout(card, true, false, { showTypeBadge: false, labelConfig: { interactive_video: true } }), 'type-badge')).toHaveLength(1)
+    expect(find(await layout(card, true, false, { labelConfig: { interactive_video: false } }), 'type-badge')).toHaveLength(0)
+    const live = { ...primaryCards[4], roomId: '456', stats: [{ label: '看过', value: 36000 }, { label: '分区', value: '生活 · 日常' }] }
+    const liveTree = await layout(live)
+    expect(words(find(liveTree, 'pub-time')[0])).toBe('直播间: 456')
+    expect(find(liveTree, 'stat-label').map(words)).toEqual(['看过', '分区'])
+    expect(formatText(live)).toContain('直播间 456')
+  })
+
+  it('uses platform and family label switches as fallbacks for exact card types', async () => {
+    const families = {
+      douyin_video: 'douyin', douyin_note: 'douyin', douyin_live_photo: 'douyin',
+      xhs_note: 'xiaohongshu', xhs_video: 'xiaohongshu', bangumi: 'bangumi', ep: 'bangumi', media: 'bangumi',
+      interactive_video: 'video', opus: 'dynamic',
+    } satisfies Partial<Record<CardData['type'], string>>
+    for (const [type, family] of Object.entries(families) as [keyof typeof families, string][]) {
+      const card: CardData = { ...simple, type }
+      expect(resolveCardTheme(card, { ...options, labelConfig: { [family]: false } }).showTypeBadge).toBe(false)
+      expect(resolveCardTheme(card, { ...options, showTypeBadge: false, labelConfig: { [family]: true } }).showTypeBadge).toBe(true)
+      expect(resolveCardTheme(card, { ...options, labelConfig: { [family]: false, [type]: true } }).showTypeBadge).toBe(true)
+    }
+  })
+
+  it('keeps external gallery badges compact and identifies live photos and XHS videos', async () => {
+    const images = [1, 2, 3, 4, 5].map(index => ({ width: 100, height: 200, url: artwork.url.replace(',', `,${' '.repeat(index)}`) }))
+    const tree = await layout({ ...simple, type: 'douyin_live_photo', livePhotoCount: 5, images })
+    expect(words(find(tree, 'type-badge')[0])).toBe('抖音实况')
+    expect(words(find(tree, 'live-photo-count')[0])).toBe('实况 5 组')
+    expect(find(tree, 'image-type-badge').map(words)).toEqual(Array(4).fill('长图'))
+    expect(find(tree, 'note-more')[0].props.style).toMatchObject({ right: 8, bottom: 8, padding: '4px 13px' })
+    expect(find(tree, 'note-more')[0].props.style.width).toBeUndefined()
+    const video = await layout({ ...simple, type: 'xhs_video', cover: artwork })
+    expect(words(find(video, 'type-badge')[0])).toBe('小红书视频')
+    expect(find(video, 'cover')).toHaveLength(1)
+  })
 })
 describe('raster input', () => {
   it.each([
@@ -478,15 +664,140 @@ describe('bundled fonts and card output', () => {
       }
       const fonts = await loadBundledFonts({ http, cacheDir: dir, specs })
       expect(fonts.map(f => f.weight)).toEqual([400, 700])
-      expect(calls).toEqual([
+      expect(calls.filter(url => url.endsWith('/reg.ttf'))).toEqual([
         'https://mirror-1.example/reg.ttf',
         'https://mirror-2.example/reg.ttf',
-        'https://mirror-1.example/bold.ttf',
       ])
+      expect(calls.filter(url => url.endsWith('/bold.ttf'))).toEqual(['https://mirror-1.example/bold.ttf'])
       expect(await readFile(join(dir, 'TestFont-Regular.ttf'))).toEqual(regularBytes)
       expect(await readFile(join(dir, 'TestFont-Bold.ttf'))).toEqual(boldBytes)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it('prioritizes domestic China mirrors for NotoSansSC and MiSans fallback specs', () => {
+    for (const spec of [...FONT_SPECS, ...MISANS_FONT_SPECS]) {
+      expect(spec.urls[0]).toMatch(/^https:\/\/ghfast\.top\//)
+      expect(spec.urls[1]).toMatch(/^https:\/\/gh-proxy\.org\//)
+    }
+    expect(MISANS_FONT_SPECS.map(s => s.file)).toEqual(['MiSans-Regular.ttf', 'MiSans-Bold.ttf'])
+  })
+
+  it('falls back to MiSans specs and rejects invalid non-font responses when primary fails', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'subx-misans-fallback-'))
+    try {
+      const validTtfRegular = Buffer.concat([Buffer.from([0x00, 0x01, 0x00, 0x00]), Buffer.from('misans-regular')])
+      const validTtfBold = Buffer.concat([Buffer.from('OTTO', 'ascii'), Buffer.from('misans-bold')])
+      const primarySpecs: BundledFontSpec[] = [
+        { file: 'MissingPrimary-Regular.ttf', weight: 400, sha256: 'deadbeef', urls: ['https://primary.example/reg.ttf'] },
+        { file: 'MissingPrimary-Bold.ttf', weight: 700, sha256: 'deadbeef', urls: ['https://primary.example/bold.ttf'] },
+      ]
+      const fallbackSpecs: BundledFontSpec[] = [
+        { file: 'FallbackMiSans-Regular.ttf', weight: 400, urls: ['https://bad.example/reg.ttf', 'https://good.example/reg.ttf'] },
+        { file: 'FallbackMiSans-Bold.ttf', weight: 700, urls: ['https://good.example/bold.ttf'] },
+      ]
+      const http: HttpClient = {
+        async request(url) {
+          if (url.startsWith('https://primary.example/')) {
+            return { status: 503, headers: {}, body: Buffer.alloc(0), url }
+          }
+          if (url === 'https://bad.example/reg.ttf') {
+            return { status: 200, headers: {}, body: Buffer.from('<html>404</html>'), url }
+          }
+          if (url === 'https://good.example/reg.ttf') {
+            return { status: 200, headers: {}, body: validTtfRegular, url }
+          }
+          return { status: 200, headers: {}, body: validTtfBold, url }
+        },
+        async json() { throw new Error('unused') },
+        async text() { throw new Error('unused') },
+      }
+      expect(isValidFontBytes(Buffer.from('<html>404</html>'))).toBe(false)
+      expect(isValidFontBytes(validTtfRegular)).toBe(true)
+      expect(isValidFontBytes(validTtfBold)).toBe(true)
+
+      const fonts = await loadBundledFonts({ http, cacheDir: dir, specs: primarySpecs, fallbackSpecs, systemFontDirs: [] })
+      expect(fonts.map(f => [f.name, f.weight])).toEqual([['NotoSansSC', 400], ['NotoSansSC', 700]])
+      expect(Buffer.from(fonts[0].data)).toEqual(validTtfRegular)
+      expect(Buffer.from(fonts[1].data)).toEqual(validTtfBold)
+      expect(await readFile(join(dir, 'FallbackMiSans-Regular.ttf'))).toEqual(validTtfRegular)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('falls back to container/system fonts and prefers CJK fonts when all downloads fail', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'subx-sysfont-fallback-'))
+    const sysDir = join(dir, 'sys-fonts')
+    const nestedDir = join(sysDir, 'cjk')
+    try {
+      await mkdir(nestedDir, { recursive: true })
+      const latinBytes = Buffer.concat([Buffer.from([0x00, 0x01, 0x00, 0x00]), Buffer.from('latin-only')])
+      const cjkRegular = Buffer.concat([Buffer.from([0x00, 0x01, 0x00, 0x00]), Buffer.from('wqy-regular')])
+      const cjkBold = Buffer.concat([Buffer.from('OTTO', 'ascii'), Buffer.from('wqy-bold')])
+      await writeFile(join(sysDir, 'DejaVuSans.ttf'), latinBytes)
+      await writeFile(join(sysDir, 'Corrupt.ttf'), Buffer.from('not-a-font'))
+      await writeFile(join(nestedDir, 'WenQuanYi-Regular.ttf'), cjkRegular)
+      await writeFile(join(nestedDir, 'WenQuanYi-Bold.otf'), cjkBold)
+
+      const primarySpecs: BundledFontSpec[] = [
+        { file: 'OfflinePrimary-Regular.ttf', weight: 400, sha256: 'deadbeef', urls: ['https://offline.example/reg.ttf'] },
+        { file: 'OfflinePrimary-Bold.ttf', weight: 700, sha256: 'deadbeef', urls: ['https://offline.example/bold.ttf'] },
+      ]
+      const fonts = await loadBundledFonts({
+        http: offlineHttp,
+        cacheDir: join(dir, 'cache'),
+        specs: primarySpecs,
+        fallbackSpecs: [],
+        systemFontDirs: [join(dir, 'nonexistent'), sysDir],
+      })
+      expect(fonts.map(f => [f.name, f.weight])).toEqual([['NotoSansSC', 400], ['NotoSansSC', 700]])
+      expect(Buffer.from(fonts[0].data)).toEqual(cjkRegular)
+      expect(Buffer.from(fonts[1].data)).toEqual(cjkBold)
+
+      expect(await loadSystemFonts([join(dir, 'nonexistent')])).toBeNull()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('formats timestamps relatively like bili-qq-bot in Asia/Shanghai timezone', () => {
+    const now = new Date('2026-12-07T19:38:00+08:00')
+    expect(formatTimestamp(Date.parse('2026-12-07T19:37:30+08:00') / 1000, now)).toBe('刚刚')
+    expect(formatTimestamp(Date.parse('2026-12-07T19:23:00+08:00') / 1000, now)).toBe('15分钟前')
+    expect(formatTimestamp(Date.parse('2026-12-07T12:00:00+08:00') / 1000, now)).toBe('7小时前')
+    expect(formatTimestamp(Date.parse('2026-12-06T12:00:00+08:00') / 1000, now)).toBe('昨天 12:00')
+    expect(formatTimestamp(Date.parse('2026-12-05T09:05:00+08:00') / 1000, now)).toBe('前天 09:05')
+    expect(formatTimestamp(Date.parse('2026-11-01T08:30:00+08:00') / 1000, now)).toBe('11月01日 08:30')
+    expect(formatTimestamp(Date.parse('2025-12-07T12:00:00+08:00') / 1000, now)).toBe('2025年12月07日 12:00')
+  })
+
+  it('renders compact common embedded cards with proportional square icon and subtle inline badge', async () => {
+    const squarePng = new PNG({ width: 120, height: 120 })
+    const squareUri = `data:image/png;base64,${PNG.sync.write(squarePng).toString('base64')}`
+    const tree = await layout({
+      ...simple,
+      type: 'dynamic',
+      embeddedCards: [{
+        kind: 'common',
+        badge: '相关游戏',
+        title: '原神',
+        subtitle: '角色扮演/二次元/冒险',
+        desc: '跨越尘世的探索之旅',
+        cover: squareUri,
+      }],
+    })
+    const coverNode = find(tree, 'resource-cover')[0]
+    expect(coverNode.props.style?.width).toBe(116)
+    expect(coverNode.props.style?.height).toBe(116)
+    const badgeNode = find(tree, 'resource-badge')[0]
+    expect(badgeNode.props.style?.backgroundColor).toBeUndefined()
+    expect(words(badgeNode)).toBe('相关游戏')
+    const cardNodes = nodes(find(tree, 'embedded-card')[0])
+    const idx = (role: string) => cardNodes.findIndex(n => n.props['data-layout'] === role)
+    expect(idx('resource-badge')).toBeLessThan(idx('resource-title'))
+    expect(idx('resource-title')).toBeLessThan(idx('resource-subtitle'))
+    expect(idx('resource-subtitle')).toBeLessThan(idx('resource-description'))
   })
 })

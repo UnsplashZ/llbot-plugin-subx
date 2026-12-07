@@ -71,6 +71,38 @@ describe('canonical platform descriptors', () => {
     const nested = `/explore/${note}?xsec_token=xy%2Bz&xsec_source=share`
     expect(links.extract(`https://www.xiaohongshu.com/login?redirectPath=${encodeURIComponent(nested)}`)[0].url).toBe(`${xhs}?xsec_token=xy%2Bz&xsec_source=share`)
   })
+  it('keeps the first signed Xiaohongshu descriptor across direct duplicates', async () => {
+    const { links, request } = resolver()
+    const signed = `${xhs}?xsec_token=first&xsec_source=pc_share`
+    const message = `${xhs} ${video} ${signed} ${xhs}?xsec_token=second ${xhs}`
+    const extracted = links.extract(message)
+    expect(extracted).toEqual([
+      expect.objectContaining({ key: `xhs_note:${note}`, url: signed, meta: expect.objectContaining({ xsec_token: 'first' }) }),
+      expect.objectContaining({ key: `video:${bv}` }),
+    ])
+    expect(await links.resolveText(message)).toEqual(extracted)
+    expect(request).not.toHaveBeenCalled()
+  })
+  it('extracts independent JSON cards with nested braces, escaped quotes and escaped URLs', () => {
+    const { links } = resolver()
+    const cards = [
+      JSON.stringify({ meta: { detail_1: { title: 'Literal } { and "}', preview: video } } }),
+      '{"meta": invalid}',
+      JSON.stringify({ meta: { news: { jumpUrl: `${xhs}?xsec_token=from-ark` } } }),
+    ].map(card => card.replaceAll('https', '\\u0068ttps'))
+    expect(links.extract(cards.join('\n'))).toEqual([
+      expect.objectContaining({ type: 'video', id: bv }),
+      expect.objectContaining({ type: 'xhs_note', id: note, meta: expect.objectContaining({ xsec_token: 'from-ark' }) }),
+    ])
+  })
+  it('reads bare JSON and CQ JSON cards in the same message alongside plain text', () => {
+    const { links } = resolver()
+    const card = JSON.stringify({ url: xhs }).replaceAll('https', '\\u0068ttps')
+    const cq = JSON.stringify({ meta: { detail: { url: video, array: [1, 2] } } })
+      .replaceAll('https', '\\u0068ttps').replaceAll(',', '&#44;').replaceAll('[', '&#91;').replaceAll(']', '&#93;')
+    expect(links.extract(`${card}\n[CQ:json,data=${cq}]\ncv123`).map(link => link.key))
+      .toEqual([`xhs_note:${note}`, `video:${bv}`, 'article:123'])
+  })
   it.each([`https://evil-bilibili.com/video/${bv}`, `https://bilibili.com.attacker.test/?id=${bv}`,
     `https://evil-douyin.com/video/${dy}`, `https://xiaohongshu.com.evil.test/explore/${note}`,
     `https://user@www.bilibili.com/video/${bv}`, `https://www.bilibili.com:444/video/${bv}`])('rejects spoofed or unsafe URL %s', async input => {
@@ -81,6 +113,19 @@ describe('canonical platform descriptors', () => {
 })
 
 describe('probe policy and cache', () => {
+  it('upgrades a direct Xiaohongshu note with the signed short-link target and reuses the cached target', async () => {
+    const { links, request } = resolver({ probeUnknownUrls: false })
+    const signed = `${xhs}?xsec_token=from-short&xsec_source=app_share`
+    const message = `${xhs} ${video} https://xhslink.com/a/Abc123`
+    request.mockResolvedValueOnce(response(signed))
+    const result = await links.resolveText(message)
+    expect(result).toEqual([
+      expect.objectContaining({ key: `xhs_note:${note}`, url: signed, meta: expect.objectContaining({ xsec_token: 'from-short' }) }),
+      expect.objectContaining({ key: `video:${bv}` }),
+    ])
+    expect(await links.resolveText(message)).toEqual(result)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
   it.each([
     ['smart', 'https://redirect.test/a', true], ['smart', 'https://redirect.test/deep/path/long', false],
     ['smart', 'https://redirect.test/a.png', false], ['smart', 'https://redirect.test/', false],

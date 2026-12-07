@@ -1,6 +1,7 @@
 import { Resvg } from '@resvg/resvg-wasm'
 import type { CardData } from '../../types.js'
 import { cardPictureUrls, type ResolvedImage } from './images.js'
+import { normalizeHexColor } from './theme.js'
 import { ensureResvgInitialized } from './wasm.js'
 
 function vibrantColor(pixels: Uint8Array): string | undefined {
@@ -52,8 +53,13 @@ export async function extractContentColor(image: ResolvedImage): Promise<string 
 
 export async function resolveContentColors(card: CardData, assets: Map<string, ResolvedImage | null>): Promise<string[]> {
   const primary = cardPictureUrls(card).map(url => assets.get(url)).find(image => image)
-  const avatar = card.author?.avatar ? assets.get(card.author.avatar.trim()) : undefined
-  for (const image of [primary, avatar]) {
+  const { author } = card
+  const dynamic = card.type === 'dynamic' || card.type === 'opus'
+  const authorColor = dynamic && (normalizeHexColor(author?.fanColor, '') || normalizeHexColor(author?.cardFocusColor, ''))
+  if (authorColor) return [authorColor]
+  const decoration = dynamic && author?.decorationCard ? assets.get(author.decorationCard.trim()) : undefined
+  const avatar = author?.avatar ? assets.get(author.avatar.trim()) : undefined
+  for (const image of [decoration, primary, avatar]) {
     if (!image) continue
     const color = await extractContentColor(image)
     if (color) return [color]

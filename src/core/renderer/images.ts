@@ -298,12 +298,27 @@ export function cardPictureUrls(card: CardData): string[] {
   const urls = [
     card.cover?.url,
     ...(card.images ?? []).slice(0, 9).map(image => image.url),
-    ...(card.media ?? []).slice(0, 6).map(media => media.poster ?? (media.type !== 'video' ? media.url : undefined)),
+    ...(card.media ?? []).slice(0, 6).map(media => media.poster ?? (media.type === 'image' ? media.url : undefined)),
   ]
   return [...new Set(urls.flatMap(url => url?.trim() ? [url.trim()] : []))]
 }
 
 export function collectCardImageUrls(card: CardData): string[] {
-  return [card.author?.avatar ?? '', card.author?.pendant ?? '', card.author?.decorationCard ?? '', ...cardPictureUrls(card),
-    ...(card.original ? collectCardImageUrls(card.original) : [])]
+  const urls = new Set<string>()
+  function collect(data: CardData): void {
+    const { author } = data
+    const candidates = [author?.avatar, author?.pendant, author?.decorationCard, author?.nameplate,
+      ...cardPictureUrls(data),
+      ...(data.richText ?? []).map(node => node.emojiUrl),
+      ...(data.titleRichText ?? []).map(node => node.emojiUrl),
+      ...(data.vote?.options ?? []).map(option => option.image),
+      ...(data.embeddedCards ?? []).map(resource => resource.cover),
+      ...(data.sections ?? []).flatMap(section => section.items.map(item => item.avatar)),
+    ]
+    for (const url of candidates) if (url?.trim()) urls.add(url.trim())
+    if (data.latestDynamic) collect(data.latestDynamic)
+    if (data.original) collect(data.original)
+  }
+  collect(card)
+  return [...urls]
 }

@@ -75,6 +75,18 @@ describe('image color extraction', () => {
     expect(await resolveContentColors({ ...content, cover: { url: 'missing' } }, assets)).toEqual(['#2846BE'])
     expect(await resolveContentColors(card, assets)).toEqual([])
   })
+  it.each(['dynamic', 'opus'] as const)('prefers explicit author colors and then decoration for %s', async type => {
+    const decoration = imageUri([[160, 40, 100, 255]]), cover = imageUri([[40, 180, 80, 255]])
+    const avatar = imageUri([[40, 70, 190, 255]]), neutral = imageUri([[255, 255, 255, 255]])
+    const assets = await loader.loadMany([decoration, cover, avatar, neutral])
+    const author = { name: 'Author', decorationCard: decoration, avatar }
+    const data = { ...card, type, cover: { url: cover } }
+    expect(await resolveContentColors({ ...data, author: { ...author, fanColor: ' #54a2bd ', cardFocusColor: '#123456' } }, assets)).toEqual(['#54A2BD'])
+    expect(await resolveContentColors({ ...data, author: { ...author, fanColor: 'invalid', cardFocusColor: '#123456' } }, assets)).toEqual(['#123456'])
+    expect(await resolveContentColors({ ...data, author }, assets)).toEqual(['#A02864'])
+    expect(await resolveContentColors({ ...data, author: { ...author, decorationCard: neutral } }, assets)).toEqual(['#28B450'])
+    expect(await resolveContentColors({ ...data, type: 'video', author: { ...author, fanColor: '#123456' } }, assets)).toEqual(['#28B450'])
+  })
   it('tints the rendered background without additional image requests', async () => {
     const cover = imageUri([[40, 180, 80, 255]])
     const request = vi.fn(offlineHttp.request)

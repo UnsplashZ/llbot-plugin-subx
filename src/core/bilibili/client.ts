@@ -1,9 +1,12 @@
-import type { CardData, CardImage, HttpClient, HttpOptions, HttpResult, LinkDescriptor, SubscriptionEvent, SubscriptionFeed } from '../../types.js'
+import type { CardData, HttpClient, HttpOptions, HttpResult, LinkDescriptor, SubscriptionEvent, SubscriptionFeed } from '../../types.js'
 import type { CredentialStore } from './credentials.js'
 import { LruCache } from '../cache.js'
 import { WbiClient } from './wbi.js'
+import {
+  articleReference, dynamicContent, gallery, image, images, mergeEmbedded, needsOpusDetail, normalizeOpus,
+  num, numericId, object, stats, stripPicturePlaceholders, text, url, voteCard, type Row,
+} from './opus.js'
 
-type Row = Record<string, unknown>
 type Params = Record<string, string>
 type CardLink = Pick<CardData, 'type' | 'id' | 'url'>
 const api = 'api.bilibili.com'
@@ -13,6 +16,10 @@ const topicHost = 'app.bilibili.com'
 const credentialHosts = new Set([api, live, www, topicHost])
 const pageLimit = 20
 const videoPageSize = 30
+const dynamicDetailPath = '/x/polymer/web-dynamic/v1/detail'
+const opusDetailPath = '/x/polymer/web-dynamic/v1/opus/detail'
+const spaceFeedPath = '/x/polymer/web-dynamic/v1/feed/space'
+const fingerprintPattern = /^(?:buvid3|buvid4|buvid_fp|b_nut)=/
 
 export class BiliApiError extends Error {
   constructor(readonly code: number, message: string) {
@@ -22,118 +29,84 @@ export class BiliApiError extends Error {
 }
 
 function invalid(): never { throw new BiliApiError(-1, 'Invalid Bilibili response') }
-function object(value: unknown): Row {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Row : {}
-}
 function requiredObject(value: unknown): Row {
   if (!value || typeof value !== 'object' || Array.isArray(value)) invalid()
   return value as Row
 }
 function rows(value: unknown): Row[] { return Array.isArray(value) ? value.map(requiredObject) : [] }
 function requiredRows(value: unknown): Row[] { return Array.isArray(value) ? value.map(requiredObject) : invalid() }
-function text(...values: unknown[]): string | undefined {
-  return values.find((v): v is string => typeof v === 'string' && v.trim().length > 0)
-}
-function num(v: unknown): number | undefined {
-  if (typeof v !== 'number' && !(typeof v === 'string' && /^\d+(?:\.\d+)?$/.test(v))) return undefined
-  return Number.isFinite(Number(v)) ? Number(v) : undefined
-}
 function identifier(v: unknown): string {
-  if (typeof v === 'string' && /^\d+$/.test(v)) return v
-  if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) return String(v)
-  return invalid()
-}
-function url(v: unknown): string | undefined {
-  if (typeof v !== 'string') return undefined
-  if (v.startsWith('//')) return 'https:' + v
-  if (/^https?:\/\//i.test(v)) return v
-}
-function image(v: unknown, size?: unknown): CardImage | undefined {
-  const row = object(v), dimensions = size ? object(size) : row
-  const src = url(typeof v === 'string' ? v : row.url ?? row.src ?? row.img_src)
-  if (src) return { url: src, width: num(dimensions.width ?? dimensions.img_width), height: num(dimensions.height ?? dimensions.img_height) }
-}
-function images(v: unknown): CardImage[] {
-  return Array.isArray(v) ? v.map(pic => image(pic)).filter((pic): pic is CardImage => !!pic) : []
-}
-function gallery(pics: CardImage[]): Pick<CardData, 'images' | 'media'> {
-  return { images: pics, media: pics.map(pic => ({ type: 'image', url: pic.url })) }
+  return numericId(v) ?? invalid()
 }
 function author(value: unknown): CardData['author'] {
   const row = object(value), name = text(row.name, row.uname, row.author_name, row.nickname)
-  const uid = text(row.mid, row.uid) ?? num(row.mid ?? row.uid)?.toString()
+  const uid = numericId(row.mid) ?? numericId(row.uid)
   const verify = object(row.official_verify ?? row.officialVerify ?? row.official)
   const type = num(verify.type)
-  const decoration = object(row.decorate ?? row.decorate_card ?? row.decorateCard), fan = object(decoration.fan)
+  const decoration = { ...object(row.decorateCard), ...object(row.decorate_card), ...object(row.decorate), ...object(row.decoration_card) }
+  const fan = object(decoration.fan), plate = object(row.nameplate), medal = object(object(row.fans_medal).medal)
   const vip = object(row.vip), vipLabel = object(vip.label)
+  const fanNumber = [fan.num_desc, fan.num_str, decoration.card_number, decoration.fan_card_no, decoration.card_no, decoration.serial,
+    row.card_number, row.fan_card_no, row.card_no, row.serial]
+    .map(value => text(value) ?? numericId(value)).find(Boolean)
   return name ? {
     uid: uid && /^[1-9]\d*$/.test(uid) ? uid : undefined,
     name, avatar: url(row.face ?? row.avatar), verified: type === undefined ? undefined : type >= 0, label: text(verify.title, verify.desc),
     verifyType: type === 0 || type === 1 ? type : undefined,
     level: num(row.level ?? object(row.level_info).current_level),
     pendant: url(typeof row.pendant === 'string' ? row.pendant : object(row.pendant).image),
-    decorationCard: url(decoration.card_url ?? decoration.image), fanNumber: text(fan.num_str), fanColor: text(fan.color),
+    decorationCard: url(typeof row.decoration_card === 'string' ? row.decoration_card : text(decoration.card_url, decoration.image)),
+    fanNumber, fanColor: text(fan.color, decoration.fan_color), nameplate: text(row.nameplate, plate.name),
     vipLabel: text(vipLabel.text) ?? (num(vip.status) === 1 ? '大会员' : undefined),
+    medalName: text(medal.medal_name, medal.medalName), medalLevel: num(medal.level ?? medal.medal_level ?? medal.medalLevel),
   } : undefined
 }
-function stats(values: Row): CardData['stats'] {
-  return Object.entries(values).flatMap(([label, value]) => typeof value === 'number' || typeof value === 'string' ? [{ label, value }] : [])
+function mergeAuthor(current: CardData['author'], enriched: CardData['author']): CardData['author'] {
+  if (!current || !enriched) return current ?? enriched
+  return { ...enriched, ...current, avatar: current.avatar ?? enriched.avatar,
+    level: current.level ?? enriched.level, verifyType: current.verifyType ?? enriched.verifyType,
+    verified: current.verified ?? enriched.verified, label: current.label ?? enriched.label,
+    pendant: current.pendant ?? enriched.pendant, decorationCard: current.decorationCard ?? enriched.decorationCard,
+    fanNumber: current.fanNumber ?? enriched.fanNumber, fanColor: current.fanColor ?? enriched.fanColor,
+    nameplate: current.nameplate ?? enriched.nameplate, vipLabel: current.vipLabel ?? enriched.vipLabel,
+    medalName: current.medalName ?? enriched.medalName, medalLevel: current.medalLevel ?? enriched.medalLevel }
 }
 function items(value: unknown): CardData['items'] {
   return rows(value).flatMap(row => {
-    const id = row.bvid ?? row.id ?? row.aid ?? row.ep_id
+    const id = row.bvid ?? row.id ?? row.aid ?? row.ep_id ?? row.cvid ?? row.sid ?? row.season_id
     const title = text(row.long_title, row.title, row.name)
     return id != null && title ? [{ id: String(id), title, description: text(row.intro, row.desc) }] : []
   })
+}
+function itemCover(value: unknown): CardData['cover'] {
+  const row = object(value)
+  return image(text(row.cover, row.pic, row.image_url, row.cover_url, row.banner_url)) ?? images(row.image_urls ?? row.covers)[0]
 }
 function plain(v: unknown): string | undefined {
   if (typeof v !== 'string') return undefined
   return text(v.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').trim())
 }
-function rich(v: unknown): string | undefined {
-  const row = object(v)
-  return text(row.text, rows(row.rich_text_nodes).map(node => text(node.text, node.orig_text)).join(''))
-}
 function videoCard(link: CardLink, row: Row): CardData {
-  const counts = object(row.stat)
+  const counts = object(row.stat), rights = object(row.rights)
+  const isInteractive = num(rights.is_stein_gate) === 1
+  const isCharging = [row.is_upower_exclusive, row.is_charging_arc, rights.is_charging_arc, rights.is_upower_exclusive]
+    .some(flag => flag === true || num(flag) === 1)
+  const pages = rows(row.pages).flatMap(entry => {
+    const page = num(entry.page), cid = num(entry.cid)
+    return page !== undefined && cid !== undefined ? [{ page, cid, part: typeof entry.part === 'string' ? entry.part : '', duration: num(entry.duration) }] : []
+  })
   const length = text(row.length, row.duration_text)
   const duration = num(row.duration) ?? (length && /^\d+(?::\d+)+$/.test(length) ? length.split(':').reduce((seconds, part) => seconds * 60 + Number(part), 0) : undefined)
-  return { ...link, title: text(row.title) ?? invalid(), description: text(row.desc, row.description),
+  return { ...link, ...(isInteractive && { type: 'interactive_video', isInteractive }), ...(isCharging && { isCharging }),
+    ...(pages.length && { pages }), title: text(row.title) ?? invalid(), description: text(row.desc, row.description),
     cover: image(row.pic ?? row.cover, row.dimension), author: author(row.owner ?? { name: row.author }), duration,
     publishedAt: num(row.pubdate ?? row.created), stats: stats({ 播放: counts.view ?? row.play, 弹幕: counts.danmaku ?? row.video_review, 点赞: counts.like, 收藏: counts.favorite, 评论: counts.reply ?? row.comment }) }
 }
-function dynamicCard(link: CardLink, row: Row): CardData {
-  const modules = requiredObject(row.modules), owner = object(modules.module_author), body = object(modules.module_dynamic)
-  const major = object(body.major), opus = object(major.opus), archive = object(major.archive), article = object(major.article)
-  const common = object(major.common ?? major.pgc ?? major.music ?? major.live)
-  const description = text(rich(body.desc), rich(opus.summary), archive.desc, article.desc, common.desc, common.desc1)
-  const rawPics = opus.pics ?? object(major.draw).items ?? article.covers
-  const pics: CardImage[] = []
-  const media: NonNullable<CardData['media']> = []
-  for (const raw of Array.isArray(rawPics) ? rawPics : []) {
-    const pic = image(raw)
-    if (!pic) continue
-    pics.push(pic)
-    const motion = url(object(raw).live_url ?? object(raw).liveUrl)
-    media.push(motion ? { type: 'live_photo', url: motion, poster: pic.url } : { type: 'image', url: pic.url })
-  }
-  const clip = url(archive.play_url ?? archive.video_url)
-  if (clip) media.push({ type: 'video', url: clip, poster: url(archive.cover) })
-  const counts = object(modules.module_stat)
-  const result: CardData = { ...link, title: text(opus.title, archive.title, article.title, common.title) ?? '',
-    description, cover: image(archive.cover ?? common.cover) ?? pics[0], images: pics, media, author: author(owner), publishedAt: num(owner.pub_ts),
-    stats: stats({ 点赞: object(counts.like).count, 评论: object(counts.comment).count, 转发: object(counts.forward).count }) }
-  const original = object(row.orig)
-  if (original.modules) {
-    const id = identifier(original.id_str ?? original.id)
-    result.original = dynamicCard({ type: 'dynamic', id, url: `https://t.bilibili.com/${id}` }, original)
-  }
-  return result
-}
-function liveCard(link: CardLink, room: Row, owner: Row): CardData {
+function liveCard(link: CardLink, room: Row, owner: Row, watched = object(room.watched_show)): CardData {
   return { ...link, title: text(room.title) ?? '直播间', description: plain(room.description) ?? text(room.area_name),
     author: author(owner), cover: image(text(room.user_cover, room.cover, room.keyframe, room.background)), liveStatus: num(room.live_status ?? room.liveStatus),
-    stats: stats({ 人气: room.online, 分区: [text(room.parent_area_name), text(room.area_name)].filter(Boolean).join(' · ') || undefined }), publishedAt: startTime(room) }
+    roomId: numericId(room.room_id ?? room.roomid) ?? numericId(link.id),
+    stats: stats({ 人气: text(watched.text_large) ?? watched.num ?? room.online, 分区: [text(room.parent_area_name), text(room.area_name)].filter(Boolean).join(' · ') || undefined }), publishedAt: startTime(room) }
 }
 function startTime(room: Row): number | undefined {
   const raw = room.live_time ?? room.live_start_time
@@ -148,10 +121,22 @@ function seasonCard(link: CardLink, season: Row, episode?: Row, includeItems = t
   const publish = object(season.publish), latest = object(season.new_ep)
   const seriesTitle = text(season.season_title, season.title) ?? invalid()
   const part = episode && text(episode.long_title, episode.share_copy, episode.title)
-  return { ...link, seasonId, title: part ? `${seriesTitle} · ${part}` : seriesTitle, description: text(season.evaluate, season.subtitle),
+  const areas = Array.isArray(season.areas) ? season.areas.map(area => text(area, object(area).name)).filter(Boolean) : []
+  const styles = Array.isArray(season.styles) ? season.styles.map(style => text(style, object(style).name)).filter(Boolean) : []
+  const typeName = text(season.type_desc), seasonType = num(season.season_type ?? season.type)
+  const isFilm = seasonType === 2 || seasonType === 3 || /电影|纪录/.test([typeName, ...styles].join(' '))
+  const release = text(publish.pub_time_show, publish.release_date_show), finished = num(publish.is_finish) === 1
+  const rawWeekday = publish.weekday ?? season.weekday
+  const weekday = num(rawWeekday), day = weekday === undefined ? text(rawWeekday) : '日一二三四五六日'[weekday]
+  const schedule = day && (/周|更新/.test(day) ? day : `每周${day}更新`)
+  const releaseStatus = isFilm ? text(publish.status_text, publish.release_status, season.status_text, latest.desc)
+    ?? (release && /播|映|上线|上映/.test(release) ? undefined : num(publish.is_started) === 0 ? '即将上映' : '已上映')
+    : finished ? '已完结' : '连载中'
+  const subtitle = [text(season.subtitle), areas.join('/'), styles.join('/')].filter(Boolean).join(' · ')
+  return { ...link, seasonId, title: part ? `${seriesTitle} · ${part}` : seriesTitle, subtitle: subtitle || undefined, description: text(season.evaluate, season.subtitle),
     cover: image(episode?.cover ?? season.cover, episode?.dimension), author: author(season.up_info), publishedAt: num(episode?.pub_time),
     duration: num(episode?.duration) === undefined ? undefined : Number(episode?.duration) / 1000, items: includeItems ? items(season.episodes) : undefined,
-    statusText: [text(publish.release_date_show), num(publish.is_finish) === 1 ? '已完结' : '连载中', text(latest.desc)].filter(Boolean).join(' · '),
+    statusText: [...new Set([release, releaseStatus, !finished && !isFilm ? schedule : undefined, !isFilm ? text(latest.desc) : undefined].filter(Boolean))].join(' · '),
     stats: stats({ 播放: counts.views, 追番: counts.follow, 弹幕: counts.danmakus, 评分: object(season.rating).score }) }
 }
 function published(ep: Row, now: number): boolean {
@@ -168,28 +153,61 @@ function riskControl(error: unknown): error is BiliApiError {
   return error instanceof BiliApiError && (error.code === -352 || error.code === -412)
 }
 
+function fingerprintCookies(cookie: string): string[] {
+  return cookie.split(/;\s*/).filter(part => fingerprintPattern.test(part))
+}
+
+function articleCard(link: CardLink, data: Row, canonicalUrl?: string, dynamic?: CardData, html?: string): CardData {
+  const counts = object(data.stats), pics = images(data.image_urls)
+  const summary = text(data.summary) ?? plain(data.content)
+  const holder = html?.match(/<(div|article)\b[^>]*(?:id="read-article-holder"|class="[^"\n]*(?:article-holder|opus-module-content)[^"\n]*")[^>]*>([\s\S]*?)<\/\1>/i)
+  const htmlBody = plain(holder?.[2]?.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '').replace(/<\/p>/gi, '\n'))?.slice(0, 2500)
+  const dynamicBody = dynamic?.description
+  const body = dynamicBody && (!summary || !needsOpusDetail(dynamicBody)) ? dynamicBody : summary ?? htmlBody
+  const description = body && (pics.length || dynamic?.images?.length) ? text(stripPicturePlaceholders(body)) : body
+  const primary = author({ mid: data.mid, uid: data.uid, name: text(data.author_name, data.author, data.uname), face: data.author_face, ...object(data.author) })
+  const articleStats = stats({ 阅读: counts.view ?? data.view, 点赞: counts.like ?? data.like, 收藏: counts.favorite ?? data.favorite })
+  const seen = new Set(dynamic?.images?.map(pic => pic.url)), extra = gallery(pics.filter(pic => !seen.has(pic.url)))
+  return { ...dynamic, ...link, canonicalUrl, title: text(data.title, dynamic?.title) ?? invalid(), description,
+    richText: body === dynamicBody ? dynamic?.richText : undefined,
+    author: mergeAuthor(primary, dynamic?.author),
+    publishedAt: [data.publish_time, data.ctime, data.ptime, dynamic?.publishedAt].map(num).find(value => value !== undefined && value > 0),
+    cover: image(text(data.banner_url, data.origin_image_url)) ?? dynamic?.cover ?? pics[0],
+    images: [...(dynamic?.images ?? []), ...(extra.images ?? [])], media: [...(dynamic?.media ?? []), ...(extra.media ?? [])],
+    stats: articleStats.length ? articleStats : dynamic?.stats,
+  }
+}
+
 export class BiliClient {
   private readonly wbi: WbiClient
   private readonly authorCache = new LruCache<NonNullable<CardData['author']>>(256, 10 * 60 * 1000)
+  private readonly authorPending = new Map<string, Promise<CardData['author']>>()
   private fingerprint?: { cookie: string; expires: number }
   private fingerprintPending?: Promise<string>
   constructor(private readonly http: HttpClient, private readonly credentials: Pick<CredentialStore, 'get'>, private readonly signal?: AbortSignal) {
     const wbiHttp: HttpClient = {
       request: (address, options) => http.request(address, options),
       text: (address, options) => http.text(address, options),
-      json: async <T>(address: string, options?: HttpOptions) => await this.envelope(new URL(address), true, options?.headers?.Cookie) as T,
+      json: async <T>(address: string, options?: HttpOptions) => {
+        const endpoint = new URL(address), cookie = options?.headers?.Cookie ?? ''
+        const response = await this.envelope(endpoint, true, cookie)
+        const anonymous = fingerprintCookies(cookie).join('; ')
+        if (response.code === -101 && cookie !== anonymous && !object(response.data).wbi_img) {
+          return await this.envelope(endpoint, true, anonymous) as T
+        }
+        return response as T
+      },
     }
     this.wbi = new WbiClient(wbiHttp, () => this.effectiveCookie(), signal)
   }
 
-  private async effectiveCookie(cookie?: string | null): Promise<string> {
-    const original = cookie ?? (await this.credentials.get()).cookie ?? ''
-    if (/(?:^|;\s*)buvid3=/.test(original)) return original
-    if (!this.fingerprint || this.fingerprint.expires <= Date.now()) {
-      const generated = await (this.fingerprintPending ??= this.loadFingerprint().finally(() => { this.fingerprintPending = undefined }))
-      return [original, generated].filter(Boolean).join('; ')
-    }
-    return [original, this.fingerprint.cookie].filter(Boolean).join('; ')
+  private async effectiveCookie(): Promise<string> {
+    const original = (await this.credentials.get()).cookie ?? ''
+    const configured = new Set(fingerprintCookies(original).map(part => part.split('=', 1)[0]))
+    if (configured.has('buvid3') && configured.has('buvid4')) return original
+    const generated = this.fingerprint && this.fingerprint.expires > Date.now() ? this.fingerprint.cookie
+      : await (this.fingerprintPending ??= this.loadFingerprint().finally(() => { this.fingerprintPending = undefined }))
+    return [original, ...fingerprintCookies(generated).filter(part => !configured.has(part.split('=', 1)[0]))].filter(Boolean).join('; ')
   }
 
   private async loadFingerprint(): Promise<string> {
@@ -207,9 +225,16 @@ export class BiliClient {
     return cookie
   }
 
-  async isLoggedIn(): Promise<boolean> {
+  async getAccountInfo(): Promise<{ loggedIn: boolean; uid?: string; name?: string }> {
     const response = await this.envelope(new URL(`https://${api}/x/web-interface/nav`), true, await this.effectiveCookie())
-    return object(response.data).isLogin === true
+    const data = object(response.data)
+    if (response.code !== 0 || data.isLogin !== true) return { loggedIn: false }
+    const uid = numericId(data.mid ?? data.uid), name = text(data.uname, data.name)
+    return { loggedIn: true, ...(uid && { uid }), ...(name && { name }) }
+  }
+
+  async isLoggedIn(): Promise<boolean> {
+    return (await this.getAccountInfo()).loggedIn
   }
 
   private async request(address: URL, cookie?: string | null, followRedirects = false): Promise<HttpResult> {
@@ -243,7 +268,12 @@ export class BiliClient {
       if (error instanceof BiliApiError) throw error
       throw new BiliApiError(-1, 'Bilibili WBI signing failed')
     }) : new URLSearchParams(params).toString()
-    const envelope = await this.envelope(new URL(`https://${host}${path}?${query}`), false, await this.effectiveCookie())
+    const address = new URL(`https://${host}${path}?${query}`)
+    const cookie = await this.effectiveCookie(), anonymous = fingerprintCookies(cookie).join('; ')
+    const envelope = await this.envelope(address, false, cookie).catch(error => {
+      if (!(error instanceof BiliApiError && error.code === -101) || cookie === anonymous) throw error
+      return this.envelope(address, false, anonymous)
+    })
     return requiredObject(envelope.data ?? envelope.result)
   }
   private async profile(uid: string): Promise<Row> {
@@ -260,28 +290,185 @@ export class BiliClient {
   private async enrichAuthor(uid: string): Promise<CardData['author']> {
     const cached = this.authorCache.get(uid)
     if (cached) return cached
-    try {
-      const data = await this.get('/x/web-interface/card', { mid: uid, photo: 'false' })
+    const pending = this.authorPending.get(uid)
+    if (pending) return pending
+    const request = this.get('/x/web-interface/card', { mid: uid, photo: 'false' }).then(data => {
       const enriched = author(requiredObject(data.card))
       if (enriched) this.authorCache.set(uid, enriched)
       return enriched
-    } catch {
-      return undefined
+    }).catch(() => undefined).finally(() => { this.authorPending.delete(uid) })
+    this.authorPending.set(uid, request)
+    return request
+  }
+
+  private async enrichCardAuthor(card: CardData, lookup = true): Promise<CardData> {
+    const current = card.author
+    if (!current?.uid) return card
+    const cached = this.authorCache.get(current.uid)
+    const hasProfile = current.level !== undefined && current.verifyType !== undefined && current.pendant !== undefined && current.vipLabel !== undefined
+    const enriched = cached ?? (lookup && !hasProfile ? await this.enrichAuthor(current.uid) : undefined)
+    card.author = mergeAuthor(current, enriched)
+    return card
+  }
+
+  private async opusItem(id: string): Promise<Row> {
+    const data = await this.get(opusDetailPath, { id })
+    return normalizeOpus(requiredObject(data.item ?? data))
+  }
+
+  private async dynamicItem(id: string): Promise<Row> {
+    const data = await this.get(dynamicDetailPath, { id, features: 'itemOpusStyle' })
+    return normalizeOpus(requiredObject(data.item))
+  }
+
+  private async resolveDynamic(link: CardLink, article?: Row | null): Promise<CardData> {
+    const source = await this.dynamicItem(link.id).then(row => ({ row, fullOpus: false })).catch(async error => {
+      if (link.type !== 'opus' && article === undefined) throw error
+      const row = await this.opusItem(link.id).catch(() => { throw error })
+      return { row, fullOpus: true }
+    })
+    return this.dynamicCard(link, source.row, article === undefined, article, source.fullOpus)
+  }
+
+  private async dynamicCard(link: CardLink, row: Row, lookupAuthor = true, article?: Row | null, fullOpus = false): Promise<CardData> {
+    requiredObject(row.modules)
+    const primary = dynamicContent(row)
+    const reference = articleReference(row)
+    const needsDetail = primary.needsDetail || (primary.isOpus && !primary.embeddedCards.length) || (link.type === 'opus' && !reference.id)
+    const detail = !fullOpus && needsDetail ? await this.opusItem(link.id).catch(() => undefined) : undefined
+    const fallback = detail && dynamicContent(detail)
+    const cv = reference.id ?? (detail && articleReference(detail).id)
+    const convert = link.type === 'opus' && cv
+    const selected = fallback?.description && (!primary.description || (!fallback.incompleteBody && (primary.incompleteBody || fallback.description.length >= primary.description.length)))
+      ? fallback : primary
+    let { description, richText } = selected
+    if (!richText.length && description === primary.description) richText = primary.richText
+    const pics = new Map(primary.pics.map(pic => [pic.url, pic])), media = [...primary.media]
+    for (const pic of fallback?.pics ?? []) if (!pics.has(pic.url)) pics.set(pic.url, pic)
+    for (const item of fallback?.media ?? []) {
+      const index = media.findIndex(existing => existing.url === item.url || (existing.type === 'image' && existing.url === item.poster))
+      if (index === -1) media.push(item)
+      else if (item.type === 'live_photo') media[index] = item
+    }
+    const useArticleBody = selected.incompleteBody
+    if (article === undefined && cv && (convert || useArticleBody)) {
+      article = await this.get('/x/article/viewinfo', { id: cv }).catch(() => null)
+    }
+    if (article && useArticleBody) {
+      const summary = text(article.summary) ?? plain(article.content)
+      if (summary && (!description || !needsOpusDetail(summary))) {
+        if (summary !== description) richText = [{ type: 'text', text: summary }]
+        description = summary
+      }
+    }
+    for (const pic of images(article?.image_urls)) {
+      if (pics.has(pic.url)) continue
+      pics.set(pic.url, pic)
+      media.push({ type: 'image', url: pic.url })
+    }
+    if (pics.size && description) {
+      description = text(stripPicturePlaceholders(description))
+      richText = richText.map(node => node.type === 'text' && node.text.includes('[图片]')
+        ? { ...node, text: node.text.replace(/\s*\[图片\]\s*/g, '\n') } : node).filter(node => node.text.length)
+      if (!description) richText = richText.filter(node => node.text.trim().length)
+    }
+    const topic = primary.topicNode ?? fallback?.topicNode
+    if (topic && !richText.some(node => node.type === 'topic' && node.text.replace(/#/g, '') === topic.text.replace(/#/g, ''))) {
+      richText = [topic, { type: 'text', text: ' ' }, ...(richText.length ? richText : description ? [{ type: 'text', text: description } as const] : [])]
+    }
+    let vote = voteCard(fallback?.vote, primary.vote)
+    if (vote?.voteId) {
+      const data = await this.get('/x/vote/vote_info', { vote_id: vote.voteId }).catch(() => undefined)
+      if (data) vote = voteCard(data, vote)
+    }
+    const embeddedCards = mergeEmbedded(primary.embeddedCards, fallback?.embeddedCards ?? [])
+    const owner = mergeAuthor(author(primary.author), author(fallback?.author))
+    const card: CardData = { ...link, title: text(primary.title, fallback?.title, article?.title) ?? '', description,
+      richText: richText.length ? richText : undefined, vote, embeddedCards: embeddedCards.length ? embeddedCards : undefined,
+      cover: primary.cover ?? fallback?.cover ?? image(text(article?.banner_url, article?.origin_image_url)) ?? pics.values().next().value,
+      images: [...pics.values()], media, author: owner, publishedAt: num(primary.author.pub_ts ?? fallback?.author.pub_ts),
+      stats: primary.stats.length ? primary.stats : fallback?.stats ?? [],
+    }
+    const original = normalizeOpus(object(object(row.orig).item ?? row.orig ?? detail?.orig))
+    if (original.modules) {
+      const id = identifier(original.id_str ?? original.id)
+      card.original = await this.dynamicCard({ type: 'dynamic', id, url: `https://t.bilibili.com/${id}` }, original, lookupAuthor)
+      if (articleReference(original).isArticle) card.isArticleOrig = true
+    }
+    if (convert) {
+      const previewOnly = !fullOpus && selected === primary && !primary.isOpus && !primary.richText.length
+        && !!text(article?.summary, plain(article?.content))
+      const parsed = { ...card, title: card.title || `专栏 cv${cv}`,
+        ...(previewOnly && { description: undefined, richText: undefined }) }
+      return this.enrichCardAuthor(articleCard({ ...link, type: 'article', id: cv }, article ?? {}, `https://${www}/opus/${link.id}`, parsed), lookupAuthor)
+    }
+    return this.enrichCardAuthor(card, lookupAuthor)
+  }
+
+  private async latestDynamic(uid: string): Promise<CardData | undefined> {
+    const data = await this.get(spaceFeedPath, { host_mid: uid, offset: '', features: 'itemOpusStyle', timezone_offset: '-480' }, api, true)
+    const sorted = (Array.isArray(data.items) ? data.items.slice(0, 5) : []).map(object).sort((a, b) =>
+      (num(object(object(b.modules).module_author).pub_ts) ?? 0) - (num(object(object(a.modules).module_author).pub_ts) ?? 0))
+    const row = sorted.find(item => numericId(item.id_str ?? item.id) && item.modules)
+    if (row) {
+      const id = identifier(row.id_str ?? row.id)
+      return this.dynamicCard({ type: 'dynamic', id, url: `https://t.bilibili.com/${id}` }, normalizeOpus(row))
     }
   }
 
-  private async enrichCardAuthor(card: CardData): Promise<CardData> {
-    const current = card.author
-    if (!current?.uid || (current.level !== undefined && current.verifyType !== undefined && current.pendant !== undefined)) return card
-    const enriched = await this.enrichAuthor(current.uid)
-    if (enriched) {
-      card.author = { ...current,
-        level: current.level ?? enriched.level, verifyType: current.verifyType ?? enriched.verifyType,
-        verified: current.verified ?? enriched.verified, label: current.label ?? enriched.label,
-        pendant: current.pendant ?? enriched.pendant, vipLabel: current.vipLabel ?? enriched.vipLabel,
+  private async resolveArticle(link: CardLink): Promise<CardData> {
+    const cv = identifier(link.id.replace(/^cv/i, '')), address = new URL(`https://${www}/read/cv${cv}`)
+    const [info, page] = await Promise.allSettled([
+      this.get('/x/article/viewinfo', { id: cv }),
+      this.effectiveCookie().then(cookie => this.request(address, cookie, true)),
+    ])
+    const data = info.status === 'fulfilled' ? info.value : null
+    const final = page.status === 'fulfilled' ? URL.parse(page.value.url) : null
+    const opusId = final?.hostname === www ? final.pathname.match(/^\/opus\/(\d+)\/?$/)?.[1] : undefined
+    const canonical = opusId ? `https://${www}/opus/${opusId}` : undefined
+    const dynamic = opusId && canonical ? await this.resolveDynamic({ type: 'dynamic', id: opusId, url: canonical }, data).catch(() => undefined) : undefined
+    if (info.status === 'rejected' && !dynamic?.title) throw info.reason
+    const html = page.status === 'fulfilled' ? page.value.body.toString('utf8') : undefined
+    return this.enrichCardAuthor(articleCard(link, data ?? {}, canonical, dynamic, html))
+  }
+
+  private async resolveLive(link: CardLink): Promise<CardData> {
+    const params = { room_id: link.id }
+    try {
+      const data = await this.get('/xlive/web-room/v1/index/getInfoByRoom', params, live)
+      const room = requiredObject(data.room_info), anchor = requiredObject(data.anchor_info)
+      const owner = requiredObject(anchor.base_info), level = object(anchor.live_info)
+      identifier(room.room_id)
+      return this.enrichCardAuthor(liveCard(link, room, { ...owner, uid: owner.uid ?? room.uid, level: owner.level ?? level.level }, object(data.watched_show ?? room.watched_show)))
+    } catch {
+      const room = await this.get('/room/v1/Room/get_info', params, live)
+      const owner = await this.get('/live_user/v1/Master/info', { uid: identifier(room.uid) }, live)
+      return this.enrichCardAuthor(liveCard(link, room, { ...requiredObject(owner.info), uid: room.uid }))
+    }
+  }
+
+  private async resolveFavorite(link: CardLink, type?: string): Promise<CardData> {
+    const subtype = type === 'article' || type === 'cheese' ? type : 'video'
+    const subtitle = { video: '视频收藏夹', article: '专栏收藏夹', cheese: '课程收藏夹' }[subtype]
+    let payload: unknown
+    if (subtype === 'video') {
+      payload = await this.get('/x/v3/fav/resource/list', { media_id: link.id, pn: '1', ps: '20', platform: 'web' })
+    } else {
+      const cookie = await this.effectiveCookie()
+      if (/(?:^|;\s*)SESSDATA=[^;\s]+/i.test(cookie)) {
+        // These endpoints read the signed-in account's own favorites.
+        const uid = subtype === 'cheese' ? (await this.getAccountInfo().catch(() => undefined))?.uid : undefined
+        const path = subtype === 'article' ? '/x/article/favorites/list/all?pn=1&ps=16'
+          : uid ? `/pugv/app/web/favorite/page?pn=1&ps=10&mid=${uid}` : undefined
+        if (path) payload = (await this.envelope(new URL(`https://${api}${path}`), false, cookie).catch(() => undefined))?.data
       }
     }
-    return card
+    const data = object(payload), info = object(data.info), nested = object(data.data)
+    const content = [payload, data.medias, data.items, data.list, data.articles, data.data, nested.list, nested.items].find(Array.isArray)
+    const first = rows(content)[0]
+    return { ...link, title: text(info.title, data.title) ?? subtitle, subtitle, description: text(info.intro, info.desc, first?.title),
+      author: author(info.upper), cover: itemCover(info) ?? itemCover(first), items: items(content),
+      stats: stats({ 内容: info.media_count ?? data.total ?? rows(content).length, 收藏: object(info.cnt_info).collect }) }
   }
 
   async resolve(link: LinkDescriptor): Promise<CardData> {
@@ -302,54 +489,36 @@ export class BiliClient {
         const episode = type === 'ep' ? rows(data.episodes).find(ep => String(ep.id) === seasonId) : undefined
         return seasonCard({ ...base, type }, data, episode)
       }
-      case 'dynamic': case 'opus': {
-        const data = await this.get('/x/polymer/web-dynamic/v1/detail', { id, features: 'itemOpusStyle' })
-        return this.enrichCardAuthor(dynamicCard({ ...base, type }, requiredObject(data.item)))
-      }
-      case 'article': {
-        const data = await this.get('/x/article/viewinfo', { id: id.replace(/^cv/, '') })
-        const pics = images(data.image_urls), counts = object(data.stats)
-        let description = text(data.summary) ?? plain(data.content)
-        if (!description) {
-          const address = new URL(`https://${www}/read/cv${identifier(id.replace(/^cv/, ''))}`)
-          const html = (await this.request(address, await this.effectiveCookie(), true)).body.toString('utf8')
-          const holder = html.match(/<(div|article)\b[^>]*(?:id="read-article-holder"|class="[^"\n]*(?:article-holder|opus-module-content)[^"\n]*")[^>]*>([\s\S]*?)<\/\1>/i)
-          description = plain(holder?.[2]?.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '').replace(/<\/p>/gi, '\n'))?.slice(0, 2500)
-        }
-        return this.enrichCardAuthor({ ...base, type, title: text(data.title) ?? invalid(), description,
-          author: author(typeof data.author === 'object' ? data.author : { mid: data.mid, uid: data.uid, name: text(data.author_name, data.author, data.uname), face: data.author_face }), publishedAt: num(data.publish_time),
-          cover: image(text(data.banner_url, data.origin_image_url)) ?? pics[0], ...gallery(pics), stats: stats({ 阅读: counts.view ?? data.view, 点赞: counts.like ?? data.like, 收藏: counts.favorite ?? data.favorite }) })
-      }
-      case 'live': {
-        const room = await this.get('/room/v1/Room/get_info', { room_id: id }, live)
-        const owner = await this.get('/live_user/v1/Master/info', { uid: identifier(room.uid) }, live)
-        return liveCard({ ...base, type }, room, requiredObject(owner.info))
-      }
+      case 'dynamic': case 'opus': return this.resolveDynamic({ ...base, type })
+      case 'article': return this.resolveArticle({ ...base, type })
+      case 'live': return this.resolveLive({ ...base, type })
       case 'user': {
         const profile = await this.profile(id)
-        const relation = 'follower' in profile ? profile : await this.get('/x/relation/stat', { vmid: id })
-        return { ...base, type, title: text(profile.name) ?? invalid(), author: author(profile), description: text(profile.sign),
-          cover: image(profile.top_photo), stats: stats({ 粉丝: relation.follower, 关注: relation.following, 获赞: profile.likes }), liveStatus: num(object(profile.live_room).liveStatus) }
+        const [relation, upstat, latestDynamic] = await Promise.all([
+          'follower' in profile ? profile : this.get('/x/relation/stat', { vmid: id }),
+          this.get('/x/space/upstat', { mid: id }).catch(() => undefined),
+          this.latestDynamic(id).catch(() => undefined),
+        ])
+        const profileAuthor = author({ mid: id, ...profile })
+        return { ...base, type, title: text(profile.name) ?? invalid(), author: profileAuthor, description: text(profile.sign), latestDynamic,
+          cover: image(profile.top_photo), stats: stats({ 粉丝: relation.follower, 关注: relation.following, 播放: object(upstat?.archive).view, 获赞: upstat?.likes ?? profile.likes }),
+          liveStatus: num(object(profile.live_room).liveStatus) }
       }
-      case 'favorite_list': {
-        const data = await this.get('/x/v3/fav/resource/list', { media_id: id, pn: '1', ps: '20', platform: 'web' })
-        const info = requiredObject(data.info), first = rows(data.medias)[0]
-        return { ...base, type, title: text(info.title) ?? invalid(), description: text(info.intro), author: author(info.upper),
-          cover: image(text(info.cover, first?.cover)), items: items(data.medias), stats: stats({ 内容: info.media_count, 收藏: object(info.cnt_info).collect }) }
-      }
+      case 'favorite_list': return this.resolveFavorite({ ...base, type }, meta.favoriteType)
       case 'audio': case 'audio_list': {
         const list = type === 'audio_list', sid = id.replace(/^a[um]/i, '')
         const root = '/audio/music-service-c/web', row = await this.get(`${root}/${list ? 'menu' : 'song'}/info`, { sid }, www)
         const songs = list ? await this.get(`${root}/song/of-menu`, { sid, pn: '1', ps: '20' }, www) : undefined
         const counts = object(row.statistic)
-        return { ...base, type, title: text(row.title) ?? invalid(), description: text(row.intro), author: author({ name: text(row.author, row.uname), face: row.face }),
-          duration: num(row.duration), cover: image(row.cover), publishedAt: num(row.passtime ?? row.ctime), items: items(songs?.data ?? songs?.list),
+        const tracks = songs?.data ?? songs?.list ?? row.songs
+        return { ...base, type, title: text(row.title) ?? invalid(), subtitle: list ? '歌单' : '音频', description: text(row.intro), author: author({ name: text(row.author, row.uname), face: row.face }),
+          duration: num(row.duration), cover: itemCover(row) ?? itemCover(rows(tracks)[0]), publishedAt: num(row.passtime ?? row.ctime), items: items(tracks),
           stats: stats({ 播放: counts.play, 收藏: counts.collect, 评论: counts.comment, 曲目: songs?.totalSize ?? row.song_num ?? row.song_count }) }
       }
       case 'topic': {
         const data = await this.get('/x/topic/web/details/top', { topic_id: id }, topicHost)
         const topic = object(data.topic_item ?? data), counts = object(topic.count ?? topic)
-        return { ...base, type, title: text(topic.name, topic.topic_name) ?? invalid(), description: text(topic.description, topic.desc),
+        return { ...base, type, title: text(topic.name, topic.topic_name) ?? invalid(), subtitle: '话题', description: text(topic.description, topic.desc),
           cover: image(topic.icon ?? topic.cover), author: author(topic.creator ?? { name: topic.creator_name }), stats: stats({ 浏览: counts.view ?? counts.view_count, 讨论: counts.discuss ?? counts.discuss_count }) }
       }
       case 'channel_series': {
@@ -363,12 +532,12 @@ export class BiliClient {
           archives = await this.get('/x/series/archives', { mid: identifier(info.mid ?? meta.uid), series_id: seriesId, pn: '1', ps: '20' })
         }
         const first = rows(archives.archives)[0]
-        return { ...base, type, title: text(info.name, info.title) ?? invalid(), description: text(info.description, info.intro), cover: image(text(info.cover, first?.pic)),
+        return { ...base, type, title: text(info.name, info.title) ?? invalid(), subtitle: isSeason ? '合集' : '列表', description: text(info.description, info.intro), cover: itemCover(info) ?? itemCover(first),
           author: author(info.upper ?? { name: first?.author }), items: items(archives.archives), stats: stats({ 视频: info.total ?? object(archives.page).total }) }
       }
       case 'article_list': {
         const data = await this.get('/x/article/list/web/articles', { id: id.replace(/^rl/, '') }), info = requiredObject(data.list)
-        return { ...base, type, title: text(info.name, info.title) ?? invalid(), description: text(info.summary, info.intro), cover: image(info.image_url),
+        return { ...base, type, title: text(info.name, info.title) ?? invalid(), subtitle: '专栏文集', description: text(info.summary, info.intro), cover: itemCover(info) ?? itemCover(rows(data.articles)[0]),
           author: author(data.author), items: items(data.articles), stats: stats({ 专栏: info.articles_count ?? rows(data.articles).length, 阅读: info.read }) }
       }
       case 'note': {
@@ -378,41 +547,57 @@ export class BiliClient {
           try { content = JSON.parse(content) } catch { invalid() }
         }
         const blocks = rows(content), pics = images(blocks.map(block => object(block.insert).imageUpload))
-        return { ...base, type, title: text(data.title) ?? `笔记 cv${id}`, description: text(data.summary, blocks.map(block => text(block.insert)).join('').trim(), plain(content)),
-          cover: pics[0] ?? image(data.banner_url), ...gallery(pics), author: author(data.author ?? data), stats: stats({ 图片: pics.length }) }
+        if (!pics.length) pics.push(...images(data.image_urls ?? data.images))
+        return { ...base, type, title: text(data.title) ?? `笔记 cv${id.replace(/^cv/i, '')}`, subtitle: '笔记', description: text(data.summary, blocks.map(block => text(block.insert)).join('').trim(), plain(content)),
+          cover: pics[0] ?? itemCover(data), ...gallery(pics), author: author(data.author ?? data), stats: stats({ 图片: pics.length }) }
       }
       case 'cheese_video': {
         const season = meta.seasonId ?? (/^ss/.test(id) ? id.slice(2) : undefined)
         const ep = meta.epId ?? id.replace(/^ep/, '')
         const data = await this.get('/pugv/view/web/season', season ? { season_id: season } : { ep_id: ep })
-        const episode = season ? undefined : rows(data.episodes).find(item => String(item.id) === ep)
-        return { ...base, type, title: text(episode?.title, data.title) ?? invalid(), description: text(data.subtitle, data.desc), cover: image(text(episode?.cover, data.cover)),
-          seasonId: identifier(data.season_id ?? season), author: author(data.up_info), items: items(data.episodes), stats: stats({ 课时: data.ep_count ?? rows(data.episodes).length, 播放: object(data.stat).play }) }
+        const episodes = rows(data.episodes), episode = season ? undefined : episodes.find(item => String(item.id) === ep)
+        return { ...base, type, title: text(episode?.title, data.title) ?? invalid(), subtitle: text(data.title) ?? '课程', description: text(data.subtitle, data.desc),
+          cover: itemCover(episode) ?? itemCover(data) ?? itemCover(episodes[0]), seasonId: identifier(data.season_id ?? season),
+          author: author(data.up_info), items: items(episodes), stats: stats({ 课时: data.ep_count ?? episodes.length, 播放: object(data.stat).play }) }
       }
       default: throw new BiliApiError(-1, 'Unsupported Bilibili link type')
     }
   }
 
-  private async dynamicFeed(uid: string, old: string | undefined, feed: SubscriptionFeed, includeVideos: boolean) {
+  private async dynamicFeed(uid: string, old: string | undefined, feed: SubscriptionFeed, includeVideos: boolean, includeArticles: boolean) {
     const previous = BigInt(identifier(old ?? '0'))
     let newest = previous, offset = ''
     const offsets = new Set<string>(), seen = new Set<string>()
     for (let page = 1; page <= pageLimit; page++) {
-      const data = await this.get('/x/polymer/web-dynamic/v1/feed/space', { host_mid: uid, offset, features: 'itemOpusStyle', timezone_offset: '-480' }, api, true)
+      const data = await this.get(spaceFeedPath, { host_mid: uid, offset, features: 'itemOpusStyle', timezone_offset: '-480' }, api, true)
       let crossed = false
       for (const item of requiredRows(data.items)) {
         const id = identifier(item.id_str ?? item.id), value = BigInt(id)
-        const tag = object(object(item.modules).module_tag)
+        const modules = object(item.modules), tag = object(modules.module_tag)
         const pinned = tag.text === '置顶' || item.is_top === true || item.is_top === 1
         if (!pinned && value <= previous) crossed = true
         if (value > newest) newest = value
         if (old === undefined || value <= previous || seen.has(id)) continue
         seen.add(id)
-        if (item.type === 'DYNAMIC_TYPE_AV' && !includeVideos) continue
-        const archive = object(object(object(object(item.modules).module_dynamic).major).archive)
-        const videoId = text(archive.bvid) ?? (archive.aid === undefined ? undefined : `av${identifier(archive.aid)}`)
-        const key = item.type === 'DYNAMIC_TYPE_AV' && videoId ? `video:${videoId}` : `dynamic:${id}`
-        feed.events.push({ key, cursor: id, card: dynamicCard({ type: 'dynamic', id, url: `https://t.bilibili.com/${id}` }, item) })
+        if (item.type === 'DYNAMIC_TYPE_LIVE_RCMD') continue
+        const article = articleReference(item)
+        if (article.isArticle && !includeArticles) continue
+        const dynamic = object(modules.module_dynamic), major = object(dynamic.major), archive = object(major.archive)
+        const archivePost = item.type === 'DYNAMIC_TYPE_AV' || major.type === 'MAJOR_TYPE_ARCHIVE'
+        const action = text(object(modules.module_author).pub_action)?.trim()
+        const descriptions = [object(dynamic.desc), object(object(major.opus).summary)]
+        const description = descriptions.map(desc => text(desc.text, (Array.isArray(desc.rich_text_nodes) ? desc.rich_text_nodes : [])
+          .map(node => text(object(node).text, object(node).orig_text) ?? '').join(''))?.trim()).find(Boolean)
+        const title = text(archive.title)?.trim()
+        const independent = action === '发布了动态视频' || /^动态视频[｜|]/.test(title ?? '')
+          || (!!title || !!text(archive.bvid) || archive.aid !== undefined) && !!description
+            && description !== title && description !== action && !/^(?:投稿|发布)了(?:一个|新)?视频[：:。！!\s]*$/.test(description)
+        const automatic = archivePost && !independent
+        if (automatic && !includeVideos) continue
+        const videoId = automatic ? text(archive.bvid) ?? (numericId(archive.aid) && `av${archive.aid}`) : undefined
+        const key = videoId ? `video:${videoId}` : article.id ? `article:cv${article.id}` : `dynamic:${id}`
+        const card = await this.dynamicCard({ type: 'dynamic', id, url: `https://t.bilibili.com/${id}` }, normalizeOpus(item), false)
+        feed.events.push({ key, cursor: id, card, kind: 'dynamic' })
       }
       if (old === undefined || crossed || data.has_more === false || data.has_more === 0) {
         feed.cursors.dynamic = String(newest)
@@ -461,7 +646,8 @@ export class BiliClient {
         }
         if (time === newestTime) newestIds.add(id)
         if (previous !== undefined && !knownAtWatermark.has(id)) {
-          feed.events.push({ key: `video:${id}`, cursor: id, card: videoCard({ type: 'video', id, url: `https://www.bilibili.com/video/${id}` }, row) })
+          const card = await this.enrichCardAuthor(videoCard({ type: 'video', id, url: `https://www.bilibili.com/video/${id}` }, row), false)
+          feed.events.push({ key: `video:${id}`, cursor: id, card, kind: 'video', videoBvid: text(row.bvid), videoDuration: card.duration })
         }
       }
       const count = num(object(data.page).count)
@@ -477,17 +663,49 @@ export class BiliClient {
     throw new BiliApiError(-1, 'Bilibili archive page limit reached before cursor')
   }
 
+  private async articleFeed(uid: string, cursors: Params, feed: SubscriptionFeed) {
+    const data = await this.get('/x/space/article', { mid: uid, pn: '1', ps: '12', sort: 'publish_time' }, api, true)
+    const articles = requiredRows(data.articles)
+    const previous = cursors.article, since = num(cursors.articleTime)
+    const previousId = BigInt(identifier(previous ?? '0'))
+    const knownIds = new Set((cursors.articleIds ?? previous ?? '').split(',').filter(Boolean))
+    const newestIds = new Set(knownIds)
+    let newest = previousId, newestTime = since ?? 0
+    const seen = new Set<string>()
+    for (const row of articles) {
+      const id = identifier(row.id ?? row.cvid), value = BigInt(id)
+      const time = [row.publish_time, row.ctime, row.ptime].map(num).find(value => value !== undefined && value > 0) ?? 0
+      if (seen.has(id)) continue
+      seen.add(id)
+      if (previous !== undefined && (since === undefined || !time ? value > previousId
+        : time > since || time === since && !knownIds.has(id))) {
+        const card = articleCard({ type: 'article', id, url: `https://www.bilibili.com/read/cv${id}` }, { mid: uid, ...row })
+        feed.events.push({ key: `article:cv${id}`, cursor: id, card, kind: 'article' })
+      }
+      if (value > newest) newest = value
+      if (!time || time < newestTime) continue
+      if (time > newestTime) { newestIds.clear(); newestTime = time }
+      newestIds.add(id)
+    }
+    feed.cursors.article = String(newest)
+    if (newestTime) {
+      feed.cursors.articleTime = String(newestTime)
+      feed.cursors.articleIds = [...newestIds].sort().join(',')
+    }
+  }
+
   private async liveFeed(uid: string, cursors: Params, feed: SubscriptionFeed) {
     const profile = await this.profile(uid)
     const room = profile.live_room === null ? { liveStatus: 0 } : profile.live_room === undefined
       ? await this.get('/room/v1/Room/getRoomInfoOld', { mid: uid }, live) : requiredObject(profile.live_room)
-    const status = num(room.liveStatus ?? room.live_status) ?? invalid()
+    const status = num(room.liveStatus ?? room.live_status)
+    if (status !== 0 && status !== 1) return
     const online = status === 1
     const roomId = online ? identifier(room.roomid ?? room.room_id) : ''
     let details = room, start = startTime(room)
     if (online && !start) {
       details = await this.get('/room/v1/Room/get_info', { room_id: roomId }, live)
-      if (num(details.live_status) !== 1) throw new BiliApiError(-1, 'Inconsistent Bilibili live status')
+      if (num(details.live_status) !== 1) return
       start = startTime(details)
     }
     const session = online ? `${roomId}:${start ?? ''}` : ''
@@ -498,22 +716,31 @@ export class BiliClient {
     feed.cursors.liveSession = online && !start && priorStart && priorRoom === roomId ? cursors.liveSession : session
     feed.cursors.liveGeneration = String(generation)
     if (changed && cursors.live !== undefined) {
-      const card = liveCard({ type: 'live', id: roomId, url: `https://live.bilibili.com/${roomId}` }, details, profile)
+      const card = await this.enrichCardAuthor(liveCard({ type: 'live', id: roomId, url: `https://live.bilibili.com/${roomId}` }, details, profile), false)
       card.publishedAt = start ?? Math.floor(Date.now() / 1000)
-      feed.events.push({ key: `live:${uid}:${session}:${generation}`, cursor: String(generation), card })
+      feed.events.push({ key: `live:${uid}:${session}:${generation}`, cursor: String(generation), card, kind: 'live' })
     }
   }
 
-  async userFeed(uid: string, cursors: Params): Promise<SubscriptionFeed> {
-    const feed: SubscriptionFeed = { events: [], cursors: { ...cursors } }
-    const anonymous = !/(?:^|;\s*)SESSDATA=[^;\s]+/i.test((await this.credentials.get()).cookie ?? '')
-    const failures: BiliApiError[] = []
-    const collect = async (load: (part: SubscriptionFeed) => Promise<void>): Promise<boolean> => {
+  async userFeed(uid: string, cursors: Params): Promise<SubscriptionFeed & { riskCode?: number }> {
+    const feed: SubscriptionFeed & { riskCode?: number } = { events: [], cursors: { ...cursors } }
+    const hasSession = /(?:^|;\s*)SESSDATA=[^;\s]+/i.test((await this.credentials.get()).cookie ?? '')
+    const isRisk = (error: unknown): error is BiliApiError => riskControl(error) || error instanceof BiliApiError && error.code === -429
+    const failures: unknown[] = []
+    let loggedIn: boolean | undefined
+    const collect = async (load: (part: SubscriptionFeed) => Promise<void>, optional = false): Promise<boolean> => {
       const part: SubscriptionFeed = { events: [], cursors: {} }
       try { await load(part) }
       catch (error) {
-        if (!anonymous || !riskControl(error)) throw error
+        this.signal?.throwIfAborted()
+        if (!optional) {
+          // Keep anonymous fallback behavior for the existing feeds. A configured cookie can have expired.
+          loggedIn ??= hasSession && await this.isLoggedIn().catch(() => false)
+          this.signal?.throwIfAborted()
+          if (!loggedIn && (hasSession || !isRisk(error))) throw error
+        }
         failures.push(error)
+        if (isRisk(error)) feed.riskCode ??= error.code
         return false
       }
       feed.events.push(...part.events)
@@ -521,9 +748,10 @@ export class BiliClient {
       return true
     }
     const videosAvailable = await collect(part => this.videoFeed(uid, cursors, part))
-    await collect(part => this.dynamicFeed(uid, cursors.dynamic, part, !videosAvailable))
+    const articlesAvailable = await collect(part => this.articleFeed(uid, cursors, part), true)
+    await collect(part => this.dynamicFeed(uid, cursors.dynamic, part, !videosAvailable, !articlesAvailable))
     await collect(part => this.liveFeed(uid, cursors, part))
-    if (failures.length === 3) throw failures[0]
+    if (failures.length === 4) throw failures.find(isRisk) ?? failures[0]
     feed.events.sort(compareEvents)
     return feed
   }

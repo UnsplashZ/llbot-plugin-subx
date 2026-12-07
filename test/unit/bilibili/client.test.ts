@@ -8,6 +8,8 @@ const paths = {
   detail: '/x/polymer/web-dynamic/v1/detail', dynamics: '/x/polymer/web-dynamic/v1/feed/space', article: '/x/article/viewinfo',
   profile: '/x/space/wbi/acc/info', followers: '/x/relation/stat', videos: '/x/space/wbi/arc/search',
   room: '/room/v1/Room/get_info', anchor: '/live_user/v1/Master/info', favorites: '/x/v3/fav/resource/list',
+  roomDetails: '/xlive/web-room/v1/index/getInfoByRoom', upstat: '/x/space/upstat',
+  opus: '/x/polymer/web-dynamic/v1/opus/detail', vote: '/x/vote/vote_info',
   audio: '/audio/music-service-c/web/song/info', menu: '/audio/music-service-c/web/menu/info', songs: '/audio/music-service-c/web/song/of-menu',
   topic: '/x/topic/web/details/top', collection: '/x/polymer/web-space/seasons_archives_list', series: '/x/series/series',
   seriesArchives: '/x/series/archives', articles: '/x/article/list/web/articles', note: '/x/note/publish/info', course: '/pugv/view/web/season',
@@ -17,7 +19,7 @@ const face = `${cdn}/face.jpg`, cover = `${cdn}/cover.jpg`
 const owner = { name: '作者', face, official_verify: { type: 1, desc: '认证说明' } }
 const nav = { code: -101, data: { wbi_img: { img_url: `${cdn}/${'a'.repeat(32)}.png`, sub_url: `${cdn}/${'b'.repeat(32)}.png` } } }
 const ok = (data: unknown) => ({ code: 0, data })
-interface Reply { status?: number; body: string }
+interface Reply { status?: number; body: string; url?: string }
 type Route = (url: URL) => unknown
 function fixture(routes: Record<string, Route>, cookie: string | null = 'SESSDATA=test-value') {
   const calls: { url: URL; options?: HttpOptions }[] = [], signal = new AbortController().signal
@@ -30,7 +32,7 @@ function fixture(routes: Record<string, Route>, cookie: string | null = 'SESSDAT
       const reply = (routes[url.pathname] ?? (url.pathname === paths.nav ? () => nav : undefined))?.(url)
       if (reply === undefined) throw new Error(`Unconfigured mock: ${url.pathname}`)
       const raw = reply as Reply
-      return { url: address, headers: new Headers(), status: raw.status ?? 200, body: Buffer.from(raw.body ?? JSON.stringify(reply)) }
+      return { url: raw.url ?? address, headers: new Headers(), status: raw.status ?? 200, body: Buffer.from(raw.body ?? JSON.stringify(reply)) }
     },
     async json() { throw new Error('Unexpected JSON call') }, async text() { throw new Error('Unexpected text call') },
   }
@@ -155,10 +157,15 @@ describe('content API', () => {
     expect(calls[1].options?.allowedHosts).toEqual(['www.bilibili.com'])
   })
   it('maps a live room and its anchor', async () => {
-    const { client, calls } = fixture({ [paths.room]: () => ok({ title: '开播', uid: 81, live_status: 1, user_cover: cover, online: 75 }), [paths.anchor]: () => ok({ info: { uname: '主播', face } }) })
-    expect(await client.resolve(link('live', '13'))).toMatchObject({ title: '开播', liveStatus: 1, author: { name: '主播', avatar: face }, stats: [{ label: '人气', value: 75 }] })
-    expect(calls.map(call => call.url.search)).toEqual(['?room_id=13', '?uid=81'])
-    expect(calls.every(call => call.options?.allowedHosts?.join() === 'api.live.bilibili.com')).toBe(true)
+    const { client, calls } = fixture({ [paths.roomDetails]: () => ({ code: -404 }),
+      [paths.room]: () => ok({ room_id: 99, title: '开播', uid: 81, live_status: 1, user_cover: cover, online: 75 }), [paths.anchor]: () => ok({ info: { uname: '主播', face } }),
+      [paths.card]: () => ok({ card: { ...owner, level: 5 } }),
+    })
+    expect(await client.resolve(link('live', '13'))).toMatchObject({ title: '开播', roomId: '99', liveStatus: 1,
+      author: { uid: '81', name: '主播', avatar: face, level: 5 }, stats: [{ label: '人气', value: 75 }] })
+    expect(calls.map(call => call.url.pathname)).toEqual([paths.roomDetails, paths.room, paths.anchor, paths.card])
+    expect(calls.slice(0, 3).map(call => call.url.search)).toEqual(['?room_id=13', '?room_id=13', '?uid=81'])
+    expect(calls.slice(0, 3).every(call => call.options?.allowedHosts?.join() === 'api.live.bilibili.com')).toBe(true)
   })
   it('uses WBI for profiles and relation/stat for follower counts', async () => {
     const { client, calls } = fixture({ [paths.profile]: () => ok({ ...owner, sign: '个签', top_photo: cover }), [paths.followers]: () => ok({ follower: 98, following: 7 }) }, null)
@@ -177,7 +184,7 @@ describe('content API', () => {
     expect(await client.resolve(link('user', '7'))).toMatchObject({ title: '作者', description: '个签', cover: { url: cover },
       author: { name: '作者', avatar: face, level: 6, verified: true, vipLabel: '大会员', pendant: cover },
       stats: [{ label: '粉丝', value: 98 }, { label: '关注', value: 7 }, { label: '获赞', value: 101 }] })
-    expect(Object.fromEntries(calls.at(-1)!.url.searchParams)).toEqual({ mid: '7', photo: 'true' })
+    expect(Object.fromEntries(calls.find(call => call.url.pathname === paths.card)!.url.searchParams)).toEqual({ mid: '7', photo: 'true' })
     expect(calls.some(call => call.url.pathname === paths.followers)).toBe(false)
   })
   it('does not fall back for missing users', async () => {
@@ -285,6 +292,215 @@ describe('long-tail dispatch', () => {
       expect(call.options?.allowedHosts).toEqual([host])
       expect(Object.fromEntries(call.url.searchParams)).toMatchObject(test.routes[i][1])
     }
+  })
+})
+
+describe('Wave 1A dynamic parsing', () => {
+  const voice = `${cdn}/emoji.png`
+  const word = (words: string) => ({ type: 'TEXT_NODE_TYPE_WORD', word: { words } })
+  const detail = (paragraphs: unknown[], basic?: object) => ({ item: { basic, modules: [
+    { module_type: 'MODULE_TYPE_TITLE', module_title: { text: '长图文' } },
+    { module_type: 'MODULE_TYPE_CONTENT', module_content: { paragraphs } },
+  ] } })
+
+  it('loads Opus paragraphs and retains structured text, topics, and actual pictures', async () => {
+    const post = dynamic('125')
+    const names = ['TEXT', 'EMOJI', 'AT', 'LINK', 'WEB', 'URL', 'BV', 'VOTE', 'LOTTERY', 'GOODS']
+    const rich = names.map(type => ({ type: 'TEXT_NODE_TYPE_RICH', rich: {
+      type: `RICH_TEXT_NODE_TYPE_${type}`, text: type, jump_url: '/video/BV123', emoji: { icon_url: voice },
+    } }))
+    const { client, calls } = fixture({
+      [paths.detail]: () => ok({ item: { ...post, modules: { ...post.modules, module_dynamic: {
+        desc: { text: '截断[图片][图片]…' }, topic: { name: '话题名称', jump_url: '//www.bilibili.com/topic/8' },
+      } } } }),
+      [paths.opus]: () => ok(detail([
+        { para_type: 1, text: { nodes: [word('完整正文 [图片]'), ...rich] } },
+        { para_type: 1, text: { nodes: [word('第二段')] } },
+        { para_type: 2, pic: { pics: [{ url: cover, width: 360, height: 240 }] } },
+      ])),
+    })
+    const card = await client.resolve(link('dynamic', '125'))
+    expect(card).toMatchObject({ title: '长图文', description: `完整正文\n${names.join('')}\n第二段`,
+      cover: { url: cover, width: 360, height: 240 }, images: [{ url: cover }], media: [{ type: 'image', url: cover }] })
+    expect(card.richText?.map(node => node.type)).toEqual(['topic', 'text', 'text', 'text', 'emoji', 'at', 'link', 'link', 'link', 'bv', 'vote', 'lottery', 'goods', 'text', 'text'])
+    expect(card.richText?.[0]).toEqual({ type: 'topic', text: '#话题名称#', url: 'https://www.bilibili.com/topic/8' })
+    expect(card.richText?.find(node => node.type === 'emoji')?.emojiUrl).toBe(voice)
+    expect(card.richText?.every(node => !node.text.includes('[图片]'))).toBe(true)
+    expect(calls.find(call => call.url.pathname === paths.opus)?.url.search).toBe('?id=125')
+  })
+
+  it('loads paragraph links when resolving a native Opus after the dynamic endpoint fails', async () => {
+    const { client } = fixture({ [paths.detail]: () => ({ code: -404 }), [paths.opus]: () => ok(detail([
+      { para_type: 1, text: { nodes: [word('正文')] } },
+      { para_type: 6, link_card: { card_type: 'LINK_CARD_TYPE_UGC', card: { ugc: { title: '相关视频', bvid: 'BV123' } } } },
+      { para_type: 6, link_card: { card_type: 'LINK_CARD_TYPE_EVA3_VOTE', card: { eva3_vote: { title: '附加投票', vote_id: 4 } } } },
+    ])), [paths.vote]: () => ok({ info: { options: [{ desc: '赞成', cnt: 9 }] } }) })
+    expect(await client.resolve(link('opus', '125'))).toMatchObject({ type: 'opus', description: '正文',
+      embeddedCards: [{ kind: 'link_card', title: '相关视频', url: 'https://www.bilibili.com/video/BV123' }],
+      vote: { voteId: '4', title: '附加投票', options: [{ desc: '赞成', count: 9 }] } })
+  })
+
+  it.each([
+    { basic: { comment_type: 12, comment_id_str: '77' } },
+    { basic: { article_type: 1, rid_str: '77' } },
+    { basic: { jump_url: '//www.bilibili.com/read/cv77?from=opus' } },
+  ])('resolves article Opus markers %o to a cv and preserves the canonical URL', async fields => {
+    const { client, calls } = fixture({ [paths.detail]: () => ok({ item: { ...dynamic('125'), ...fields } }),
+      [paths.article]: () => ok({ title: '专栏标题', summary: '专栏摘要', ptime: 321, image_urls: [cover] }),
+    })
+    expect(await client.resolve(link('opus', '125'))).toMatchObject({ type: 'article', id: '77',
+      canonicalUrl: 'https://www.bilibili.com/opus/125', title: '专栏标题', description: '专栏摘要', cover: { url: cover }, publishedAt: 321 })
+    expect(calls.find(call => call.url.pathname === paths.article)?.url.search).toBe('?id=77')
+  })
+
+  it('parses wrapped article originals, deduplicates topics and embedded cards, and degrades unavailable votes', async () => {
+    const post = dynamic('125'), orig = dynamic('124')
+    const common = { title: '推荐', cover, jump_url: '/video/BV123?spm_id_from=1' }
+    const module_dynamic = {
+      desc: { text: '图文[图片][图片]…' },
+      major: { opus: { jump_url: '/read/cv77' }, common,
+        live_rcmd: { content: JSON.stringify({ live_play_info: { title: '直播', room_id: 19, watched_show: { num: 0 } } }) },
+        pgc: { title: '番剧' }, archive: { title: '视频' }, article: { title: '专栏' }, ugc_season: { title: '合集' },
+        courses: { title: '课程' }, medialist: { title: '收藏' },
+      },
+      additional: { common, opus_link_cards: [{ title: common.title, subtitle: '详情', jump_url: '/video/BV123' }],
+        vote: { vote_id: 6, title: '投票', items: [{ desc: '甲', cnt: 0, image: cover }] } },
+    }
+    const { client } = fixture({
+      [paths.detail]: () => ok({ item: { ...post,
+        modules: { ...post.modules, module_dynamic: { topic: { name: '已有' }, desc: { rich_text_nodes: [{ type: 'TOPIC', text: '#已有#' }] } } },
+        orig: { item: { ...orig, modules: { ...orig.modules, module_dynamic } } },
+      } }),
+      [paths.opus]: () => ({ code: -404 }),
+      [paths.article]: () => ok({ title: '专栏', summary: '完整摘要 [图片]', image_urls: [cover] }),
+      [paths.vote]: () => ({ code: -404 }),
+    })
+    const card = await client.resolve(link('dynamic', '125'))
+    expect(card).toMatchObject({ isArticleOrig: true, richText: [{ type: 'topic', text: '#已有#' }], original: {
+      id: '124', description: '完整摘要', images: [{ url: cover }], vote: { voteId: '6', title: '投票', options: [{ desc: '甲', count: 0, image: cover }] },
+    } })
+    expect(card.original?.embeddedCards?.map(item => item.title)).toEqual(['视频', '合集', '番剧', '直播', '专栏', '推荐', '课程', '收藏'])
+    expect(card.original?.embeddedCards?.find(item => item.kind === 'live')).toMatchObject({ url: 'https://live.bilibili.com/19', stats: [{ label: '人气', value: 0 }] })
+    expect(card.original?.embeddedCards?.find(item => item.kind === 'common')?.subtitle).toBe('详情')
+  })
+
+  it('hydrates both vote response layouts and keeps zero counts', async () => {
+    for (const data of [
+      { info: { title: '详情标题', desc: '说明', cnt: 0, choice_cnt: 2, options: [{ desc: '甲', cnt: 0, image: cover }] } },
+      { data: { title: '详情标题', desc: '说明', join_num: 0, choice_cnt: 2, choices: [{ desc: '甲', count: 0, image: cover }] } },
+    ]) {
+      const post = dynamic('125')
+      const { client, calls } = fixture({ [paths.detail]: () => ok({ item: { ...post, modules: { ...post.modules, module_dynamic: {
+        ...post.modules.module_dynamic, additional: { vote: { vote_id: '6', title: '预览' } },
+      } } } }), [paths.vote]: () => ok(data) })
+      expect((await client.resolve(link('dynamic', '125'))).vote).toEqual({ voteId: '6', title: '详情标题', desc: '说明', joinNum: 0,
+        choiceCnt: 2, options: [{ desc: '甲', count: 0, image: cover }] })
+      expect(calls.find(call => call.url.pathname === paths.vote)?.url.search).toBe('?vote_id=6')
+    }
+  })
+})
+
+describe('Wave 1A content metadata', () => {
+  it('merges redirected article content and cover without rereading cv metadata', async () => {
+    const post = dynamic('125')
+    const { client, calls } = fixture({
+      [paths.article]: () => ok({ title: '专栏', summary: '摘要', publish_time: 0, ctime: 501, ptime: 502 }),
+      '/read/cv77': () => ({ url: 'https://www.bilibili.com/opus/125?from=read', body: '' }),
+      [paths.detail]: () => ok({ item: { ...post, modules: { ...post.modules, module_dynamic: {
+        desc: { text: '完整正文', rich_text_nodes: [{ text: '完整正文' }] }, major: { draw: { items: [{ url: cover }] } },
+      } } } }),
+    })
+    expect(await client.resolve(link('article', '77'))).toMatchObject({ type: 'article', id: '77', canonicalUrl: 'https://www.bilibili.com/opus/125',
+      title: '专栏', description: '完整正文', richText: [{ type: 'text', text: '完整正文' }], cover: { url: cover }, publishedAt: 501 })
+    expect(calls.filter(call => call.url.pathname === paths.article)).toHaveLength(1)
+  })
+
+  it.each([{ text_large: '2.5万人看过', num: 25000 }, { num: 0 }])('uses canonical live room and watched_show %o', async watched_show => {
+    const { client, calls } = fixture({
+      [paths.roomDetails]: () => ok({ room_info: { title: '直播', room_id: 1234, uid: 7, online: 999 },
+        anchor_info: { base_info: { uname: '主播', face } }, watched_show }),
+      [paths.card]: () => ok({ card: { ...owner, level: 4 } }),
+    })
+    expect(await client.resolve(link('live', '12'))).toMatchObject({ roomId: '1234', author: { name: '主播', uid: '7', level: 4 },
+      stats: [{ label: '人气', value: watched_show.text_large ?? watched_show.num }] })
+    expect(calls.map(call => call.url.pathname)).toEqual([paths.roomDetails, paths.card])
+  })
+
+  it('hydrates the latest of the first five dynamics and records upstat and fan medals', async () => {
+    const { client, calls } = fixture({
+      [paths.profile]: () => ok({ ...owner, follower: 5, fans_medal: { medal: { medal_name: '勋章', level: 7 } } }),
+      [paths.upstat]: () => ok({ archive: { view: 600 }, likes: 0 }),
+      [paths.dynamics]: () => ok({ items: [dynamic('1', 99, true), dynamic('2', 200), dynamic('3', 199), dynamic('4', 50), dynamic('5', 201), dynamic('6', 300)] }),
+    })
+    expect(await client.resolve(link('user', '7'))).toMatchObject({ author: { medalName: '勋章', medalLevel: 7 },
+      stats: [{ label: '粉丝', value: 5 }, { label: '播放', value: 600 }, { label: '获赞', value: 0 }],
+      latestDynamic: { id: '5', title: '', description: 'post 5', publishedAt: 201 } })
+    expect(Object.fromEntries(calls.find(call => call.url.pathname === paths.dynamics)!.url.searchParams))
+      .toMatchObject({ host_mid: '7', offset: '', features: 'itemOpusStyle', timezone_offset: '-480' })
+  })
+
+  it('deduplicates in-flight author requests and merges decoration, numbers and nameplate', async () => {
+    const { client, calls } = fixture({ [paths.view]: () => ok({ title: '视频', owner: { ...owner, mid: 7 } }),
+      [paths.card]: () => ok({ card: { ...owner, mid: 7, decoration_card: { card_url: cover, fan: { num_desc: '0007', color: '#f00' }, card_number: 9 },
+        nameplate: { name: '铭牌' } } }),
+    })
+    const result = await Promise.all([client.resolve(link('video', 'av1')), client.resolve(link('video', 'av2'))])
+    for (const card of result) expect(card.author).toMatchObject({ decorationCard: cover, fanNumber: '0007', fanColor: '#f00', nameplate: '铭牌' })
+    expect(calls.filter(call => call.url.pathname === paths.card)).toHaveLength(1)
+  })
+
+  it('retains the full page list and recognizes interactive and charging videos', async () => {
+    const { client } = fixture({ [paths.view]: () => ok({ title: '视频', rights: { is_stein_gate: 1, is_charging_arc: 1 },
+      pages: [{ page: 1, cid: 101, part: '开场', duration: 30 }, { page: 2, cid: 102, part: '第二部分', duration: 42 }],
+    }) })
+    expect(await client.resolve(link('video', 'av1'))).toMatchObject({ type: 'interactive_video', isInteractive: true, isCharging: true,
+      pages: [{ page: 1, cid: 101, part: '开场', duration: 30 }, { page: 2, cid: 102, part: '第二部分', duration: 42 }] })
+  })
+
+  it.each([{ publish: { pub_time_show: '12月7日开播', weekday: 1 }, status: '12月7日开播 · 连载中 · 每周一更新' },
+    { publish: { pub_time_show: '12月7日', status_text: '已上线' }, season_type: 3, status: '12月7日 · 已上线' },
+  ])('adds season region, style and schedule or film status', async ({ status, ...fields }) => {
+    const { client } = fixture({ [paths.season]: () => ok({ ...season, ...fields, areas: [{ name: '日本' }], styles: ['悬疑', { name: '剧情' }] }) })
+    expect(await client.resolve(link('bangumi', '56'))).toMatchObject({ subtitle: '日本 · 悬疑/剧情', statusText: status })
+  })
+
+  it('uses the first favorite entry when list metadata is absent', async () => {
+    const { client } = fixture({ [paths.favorites]: () => ok({ medias: [{ id: 88, title: '第一项', pic: cover }] }) })
+    expect(await client.resolve(link('favorite_list', '9'))).toMatchObject({ subtitle: '视频收藏夹', cover: { url: cover },
+      items: [{ id: '88', title: '第一项' }], stats: [{ label: '内容', value: 1 }] })
+  })
+
+  it.each([['article', '专栏收藏夹'], ['cheese', '课程收藏夹']])('degrades unavailable %s favorites to a typed card', async (type, subtitle) => {
+    const { client } = fixture({}, null)
+    expect(await client.resolve(link('favorite_list', '9', { favoriteType: type }))).toMatchObject({ title: subtitle, subtitle, items: [] })
+  })
+})
+
+describe('Wave 1A credential fallback', () => {
+  it('fills only buvid4 when buvid3 already exists', async () => {
+    const { client, calls } = fixture({ [paths.spi]: () => ok({ b_3: 'generated', b_4: 'four' }), [paths.view]: () => ok({ title: '视频' }) }, 'buvid3=configured')
+    await client.resolve(link('video', 'av1'))
+    expect(calls.find(call => call.url.pathname === paths.view)?.options?.headers?.Cookie).toBe('buvid3=configured; buvid4=four')
+  })
+
+  it.each([0, -101])('retries a public -101 just once with only fingerprint cookies', async secondCode => {
+    const cookie = 'SESSDATA=invalid; buvid3=three; buvid4=four; other=value'
+    let attempts = 0
+    const { client, calls } = fixture({ [paths.view]: () => ++attempts === 1 || secondCode ? { code: -101 } : ok({ title: '视频' }) }, cookie)
+    const result = client.resolve(link('video', 'av1'))
+    if (secondCode) await expect(result).rejects.toMatchObject({ code: -101 })
+    else await expect(result).resolves.toMatchObject({ title: '视频' })
+    expect(calls.map(call => call.options?.headers?.Cookie)).toEqual([cookie, 'buvid3=three; buvid4=four'])
+  })
+
+  it('exposes the account identity and does not report a stale identity as logged in', async () => {
+    const payload = { isLogin: true, mid: '9223372036854775807', uname: '已登录账号' }
+    let code = 0
+    const { client, calls } = fixture({ [paths.nav]: () => ({ code, data: payload }) })
+    expect(await client.getAccountInfo()).toEqual({ loggedIn: true, uid: payload.mid, name: payload.uname })
+    code = -101
+    expect(await client.getAccountInfo()).toEqual({ loggedIn: false })
+    expect(calls.filter(call => call.url.pathname === paths.nav)).toHaveLength(2)
   })
 })
 

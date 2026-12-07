@@ -1,4 +1,4 @@
-import type { CardType } from '../../types.js'
+import type { CardRichNode, CardType } from '../../types.js'
 
 export const MATERIAL_PATHS = {
   view: 'M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z',
@@ -16,14 +16,23 @@ export const MATERIAL_PATHS = {
   music: 'M12 3v12.55A4 4 0 1 0 14 19V7h6V3h-8z',
   live: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM5.64 5.64l1.42 1.42a7 7 0 0 0 0 9.88l-1.42 1.42a9 9 0 0 1 0-12.72zm12.72 0a9 9 0 0 1 0 12.72l-1.42-1.42a7 7 0 0 0 0-9.88l1.42-1.42zM2.81 2.81l1.42 1.42a11 11 0 0 0 0 15.54l-1.42 1.42a13 13 0 0 1 0-18.38zm18.38 0a13 13 0 0 1 0 18.38l-1.42-1.42a11 11 0 0 0 0-15.54l1.42-1.42z',
   topic: 'M9 2h2L9 22H7L9 2zm6 0h2l-2 20h-2l2-20zM3 8h18v2H3V8zm-1 6h18v2H2v-2z',
+  link: 'M3.9 12a3.1 3.1 0 0 1 3.1-3.1h4V7H7a5 5 0 0 0 0 10h4v-1.9H7A3.1 3.1 0 0 1 3.9 12zM8 11h8v2H8zm9-4h-4v1.9h4a3.1 3.1 0 1 1 0 6.2h-4V17h4a5 5 0 0 0 0-10z',
+  vote: 'M3 7h2v2H3zm4 0h14v2H7zm-4 4h2v2H3zm4 0h14v2H7zm-4 4h2v2H3zm4 0h14v2H7z',
+  lottery: 'M20 6h-3.2A3 3 0 0 0 12 2.8 3 3 0 0 0 7.2 6H4a2 2 0 0 0-2 2v4h2v9h16v-9h2V8a2 2 0 0 0-2-2zM9 4a1 1 0 0 1 2 0v2H9a1 1 0 0 1 0-2zm5 0a1 1 0 1 1 1 2h-2V4zm-3 15H6v-7h5zm0-9H4V8h7zm7 9h-5v-7h5zm2-9h-7V8h7z',
+  goods: 'M7 6V5a5 5 0 0 1 10 0v1h4l1 16H2L3 6zm2 0h6V5a3 3 0 0 0-6 0zm-4 2-.75 12h15.5L19 8h-2v3h-2V8H9v3H7V8z',
 } as const
 
 export type IconName = keyof typeof MATERIAL_PATHS
 
+export const RICH_TEXT_ICONS: Partial<Record<CardRichNode['type'], IconName>> = {
+  link: 'link', bv: 'play', vote: 'vote', lottery: 'lottery', goods: 'goods',
+}
+
 const TYPE_ICONS: Partial<Record<CardType, IconName>> = {
-  video: 'play', live: 'live', bangumi: 'movie', ep: 'movie', media: 'movie', dynamic: 'feed', opus: 'feed',
+  video: 'play', interactive_video: 'play', xhs_video: 'play', live: 'live', bangumi: 'movie', ep: 'movie',
+  media: 'movie', dynamic: 'feed', opus: 'feed',
   user: 'person', favorite_list: 'star', audio: 'music', audio_list: 'music', topic: 'topic',
-  douyin: 'music', douyin_video: 'music', douyin_note: 'music',
+  douyin: 'music', douyin_video: 'music', douyin_note: 'music', douyin_live_photo: 'live',
 }
 
 export function svgDataUri(svg: string): string {

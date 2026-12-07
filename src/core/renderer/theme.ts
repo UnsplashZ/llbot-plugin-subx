@@ -7,6 +7,8 @@ export interface RendererOptions {
   showId: boolean
   gradientColor1: string
   gradientColor2: string
+  showTypeBadge?: boolean
+  labelConfig?: Record<string, boolean>
 }
 
 export interface TypeBadgeSpec {
@@ -38,6 +40,7 @@ export interface CardTheme {
   badge: TypeBadgeSpec
   badgeBg: string
   badgeTextColor: string
+  showTypeBadge?: boolean
   gradientLayers: string[]
   baseGradient: string
   overlayGradient: string | null
@@ -125,7 +128,7 @@ export function isNightModeActive(
   const startMinutes = parseClockMinutes(options.nightStart, 21 * 60)
   const endMinutes = parseClockMinutes(options.nightEnd, 6 * 60)
 
-  if (startMinutes === endMinutes) return false
+  if (startMinutes === endMinutes) return true
   if (startMinutes < endMinutes) {
     return currentMinutes >= startMinutes && currentMinutes < endMinutes
   }
@@ -134,6 +137,7 @@ export function isNightModeActive(
 
 const TYPE_CONFIG: Record<CardType, TypeBadgeSpec> = {
   video: { label: '视频', color: '#FB7299', glyph: '▶' },
+  interactive_video: { label: '互动视频', color: '#FB7299', glyph: '▶' },
   bangumi: { label: '番剧', color: '#00A1D6', glyph: '●' },
   ep: { label: '番剧', color: '#00A1D6', glyph: '●' },
   media: { label: '番剧', color: '#00A1D6', glyph: '●' },
@@ -153,18 +157,29 @@ const TYPE_CONFIG: Record<CardType, TypeBadgeSpec> = {
   douyin: { label: '抖音', color: '#333550', glyph: '♪' },
   douyin_video: { label: '抖音视频', color: '#333550', glyph: '♪' },
   douyin_note: { label: '抖音图集', color: '#333550', glyph: '▤' },
+  douyin_live_photo: { label: '抖音实况', color: '#333550', glyph: '◉' },
   xiaohongshu: { label: '小红书', color: '#FF2442', glyph: '■' },
   xhs_note: { label: '小红书笔记', color: '#FF2442', glyph: '■' },
+  xhs_video: { label: '小红书视频', color: '#FF2442', glyph: '▶' },
   subscriptionList: { label: '订阅列表', color: '#FB7299', glyph: '≡' },
+  help: { label: '使用帮助', color: '#00A1D6', glyph: '?' },
   generic: { label: '内容预览', color: '#00A1D6', glyph: '◆' },
 }
 
 export function resolveTypeBadge(card: CardData): TypeBadgeSpec {
-  const base = TYPE_CONFIG[card.type] ?? TYPE_CONFIG.generic
-  if (card.badge && card.badge.trim()) {
-    return { ...base, label: card.badge.trim() }
-  }
-  return base
+  const type = card.type === 'video' && card.isInteractive ? 'interactive_video' : card.type
+  const base = TYPE_CONFIG[type] ?? TYPE_CONFIG.generic
+  const label = card.badge?.trim() || base.label
+  return { ...base, label: card.isCharging && !label.includes('充电') ? `充电${label}` : label }
+}
+
+function labelGroup(type: CardType): string {
+  if (type.startsWith('douyin')) return 'douyin'
+  if (type.startsWith('xhs')) return 'xiaohongshu'
+  if (type === 'ep' || type === 'media') return 'bangumi'
+  if (type === 'interactive_video') return 'video'
+  if (type === 'opus') return 'dynamic'
+  return type
 }
 
 export function resolveCardTheme(
@@ -175,6 +190,7 @@ export function resolveCardTheme(
 ): CardTheme {
   const isNight = isNightModeActive(options, now)
   const badge = resolveTypeBadge(card)
+  const { labelConfig } = options
   const accentColor1 = normalizeHexColor(options.gradientColor1, DEFAULT_PREVIEW_ATMOSPHERE_COLOR1)
   const accentColor2 = normalizeHexColor(options.gradientColor2, DEFAULT_PREVIEW_ATMOSPHERE_COLOR2)
   const contentColor = contentColors.map(color => normalizeHexColor(color, '')).find(Boolean)
@@ -212,6 +228,7 @@ export function resolveCardTheme(
     badge,
     badgeBg,
     badgeTextColor: '#FFFFFF',
+    showTypeBadge: labelConfig?.[card.type] ?? labelConfig?.[labelGroup(card.type)] ?? options.showTypeBadge ?? true,
     gradientLayers: [
       ...(contentColor ? [`radial-gradient(ellipse 96% 72% at 36% 14%, ${hexToRgba(contentColor, tintAlpha)} 0%, ${hexToRgba(contentColor, tintAlpha * 0.55)} 42%, ${hexToRgba(contentColor, tintAlpha * 0.22)} 68%, transparent 86%)`] : []),
       `radial-gradient(ellipse 88% 64% at 84% 14%, ${hexToRgba(accentColor1, isNight ? 0.16 : 0.34)} 0%, transparent 76%)`,
