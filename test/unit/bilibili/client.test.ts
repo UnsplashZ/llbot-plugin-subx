@@ -267,7 +267,7 @@ describe('resolved author enrichment', () => {
       [paths.card]: () => ok({ card: enrichedOwner }) })
     expect((await client.resolve(link('article', '123'))).author).toMatchObject({ uid: '7', name: 'Primary author', avatar: face, level: 6 })
   })
-  it('does not enrich authors during subscription polling', async () => {
+  it('shares one author lookup across new video and dynamic subscription events', async () => {
     const post = dynamic('8')
     const { client, calls } = feedFixture({
       [paths.dynamics]: () => ok({ items: [{ ...post, modules: { ...post.modules, module_author: { ...owner, mid: '7' } } }], has_more: false }),
@@ -276,8 +276,8 @@ describe('resolved author enrichment', () => {
     })
     const feed = await client.userFeed('7', { dynamic: '7', video: 'BVold', videoTime: '90', live: '0' })
     expect(feed.events).toHaveLength(2)
-    expect(feed.events.every(event => event.card.author?.level === undefined)).toBe(true)
-    expect(calls.some(call => call.url.pathname === paths.card)).toBe(false)
+    for (const event of feed.events) expect(event.card.author).toMatchObject({ uid: '7', level: 6 })
+    expect(calls.filter(call => call.url.pathname === paths.card)).toHaveLength(1)
   })
 })
 

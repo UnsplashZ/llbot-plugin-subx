@@ -86,20 +86,24 @@ function plain(v: unknown): string | undefined {
   if (typeof v !== 'string') return undefined
   return text(v.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').trim())
 }
+function chargingVideo(row: Row): boolean {
+  return [row.is_upower_exclusive, row.is_charging_arc].some(flag => flag === true || num(flag) === 1)
+}
+function videoDuration(row: Row): number | undefined {
+  const length = text(row.length, row.duration_text)
+  return num(row.duration) ?? (length && /^\d+(?::\d+)+$/.test(length) ? length.split(':').reduce((seconds, part) => seconds * 60 + Number(part), 0) : undefined)
+}
 function videoCard(link: CardLink, row: Row): CardData {
   const counts = object(row.stat), rights = object(row.rights)
   const isInteractive = num(rights.is_stein_gate) === 1
-  const isCharging = [row.is_upower_exclusive, row.is_charging_arc, rights.is_charging_arc, rights.is_upower_exclusive]
-    .some(flag => flag === true || num(flag) === 1)
+  const isCharging = chargingVideo(row) || chargingVideo(rights)
   const pages = rows(row.pages).flatMap(entry => {
     const page = num(entry.page), cid = num(entry.cid)
     return page !== undefined && cid !== undefined ? [{ page, cid, part: typeof entry.part === 'string' ? entry.part : '', duration: num(entry.duration) }] : []
   })
-  const length = text(row.length, row.duration_text)
-  const duration = num(row.duration) ?? (length && /^\d+(?::\d+)+$/.test(length) ? length.split(':').reduce((seconds, part) => seconds * 60 + Number(part), 0) : undefined)
   return { ...link, ...(isInteractive && { type: 'interactive_video', isInteractive }), ...(isCharging && { isCharging }),
     ...(pages.length && { pages }), title: text(row.title) ?? invalid(), description: text(row.desc, row.description),
-    cover: image(row.pic ?? row.cover, row.dimension), author: author(row.owner ?? { name: row.author }), duration,
+    cover: image(row.pic ?? row.cover, row.dimension), author: author(row.owner ?? { mid: row.mid ?? row.uid, name: row.author }), duration: videoDuration(row),
     publishedAt: num(row.pubdate ?? row.created), stats: stats({ 播放: counts.view ?? row.play, 弹幕: counts.danmaku ?? row.video_review, 点赞: counts.like, 收藏: counts.favorite, 评论: counts.reply ?? row.comment }) }
 }
 function liveCard(link: CardLink, room: Row, owner: Row, watched = object(room.watched_show)): CardData {
@@ -321,6 +325,11 @@ export class BiliClient {
     return normalizeOpus(requiredObject(data.item))
   }
 
+  private async resolveVideo(link: CardLink): Promise<CardData> {
+    const params: Params = /^BV/i.test(link.id) ? { bvid: link.id } : { aid: identifier(link.id.replace(/^av/i, '')) }
+    return this.enrichCardAuthor(videoCard({ ...link, type: 'video' }, await this.get('/x/web-interface/view', params)), true)
+  }
+
   private async resolveDynamic(link: CardLink, article?: Row | null): Promise<CardData> {
     const source = await this.dynamicItem(link.id).then(row => ({ row, fullOpus: false })).catch(async error => {
       if (link.type !== 'opus' && article === undefined) throw error
@@ -475,10 +484,7 @@ export class BiliClient {
     const { type, id, meta } = link
     const base = { type, id, url: link.url }
     switch (type) {
-      case 'video': {
-        const params: Params = /^BV/i.test(id) ? { bvid: id } : { aid: identifier(id.replace(/^av/i, '')) }
-        return this.enrichCardAuthor(videoCard({ ...base, type }, await this.get('/x/web-interface/view', params)))
-      }
+      case 'video': return this.resolveVideo({ ...base, type })
       case 'bangumi': case 'media': case 'ep': {
         let seasonId = id.replace(/^(md|ss|ep)/i, '')
         if (type === 'media') {
@@ -596,7 +602,11 @@ export class BiliClient {
         if (automatic && !includeVideos) continue
         const videoId = automatic ? text(archive.bvid) ?? (numericId(archive.aid) && `av${archive.aid}`) : undefined
         const key = videoId ? `video:${videoId}` : article.id ? `article:cv${article.id}` : `dynamic:${id}`
-        const card = await this.dynamicCard({ type: 'dynamic', id, url: `https://t.bilibili.com/${id}` }, normalizeOpus(item), false)
+        const link: CardLink = { type: 'dynamic', id, url: `https://t.bilibili.com/${id}` }
+        const card = await this.resolveDynamic(link).catch(() => {
+          this.signal?.throwIfAborted()
+          return this.dynamicCard(link, normalizeOpus(item), true)
+        })
         feed.events.push({ key, cursor: id, card, kind: 'dynamic' })
       }
       if (old === undefined || crossed || data.has_more === false || data.has_more === 0) {
@@ -646,7 +656,13 @@ export class BiliClient {
         }
         if (time === newestTime) newestIds.add(id)
         if (previous !== undefined && !knownAtWatermark.has(id)) {
-          const card = await this.enrichCardAuthor(videoCard({ type: 'video', id, url: `https://www.bilibili.com/video/${id}` }, row), false)
+          const link: CardLink = { type: 'video', id, url: `https://www.bilibili.com/video/${id}` }
+          const card = await this.resolveVideo(link).catch(() => {
+            this.signal?.throwIfAborted()
+            return this.enrichCardAuthor(videoCard(link, { mid: uid, ...row }), true)
+          })
+          if (chargingVideo(row)) card.isCharging = true
+          card.duration ??= videoDuration(row)
           feed.events.push({ key: `video:${id}`, cursor: id, card, kind: 'video', videoBvid: text(row.bvid), videoDuration: card.duration })
         }
       }
@@ -679,7 +695,11 @@ export class BiliClient {
       seen.add(id)
       if (previous !== undefined && (since === undefined || !time ? value > previousId
         : time > since || time === since && !knownIds.has(id))) {
-        const card = articleCard({ type: 'article', id, url: `https://www.bilibili.com/read/cv${id}` }, { mid: uid, ...row })
+        const link: CardLink = { type: 'article', id, url: `https://www.bilibili.com/read/cv${id}` }
+        const card = await this.resolveArticle(link).catch(() => {
+          this.signal?.throwIfAborted()
+          return this.enrichCardAuthor(articleCard(link, { mid: uid, ...row }), true)
+        })
         feed.events.push({ key: `article:cv${id}`, cursor: id, card, kind: 'article' })
       }
       if (value > newest) newest = value
@@ -716,8 +736,13 @@ export class BiliClient {
     feed.cursors.liveSession = online && !start && priorStart && priorRoom === roomId ? cursors.liveSession : session
     feed.cursors.liveGeneration = String(generation)
     if (changed && cursors.live !== undefined) {
-      const card = await this.enrichCardAuthor(liveCard({ type: 'live', id: roomId, url: `https://live.bilibili.com/${roomId}` }, details, profile), false)
-      card.publishedAt = start ?? Math.floor(Date.now() / 1000)
+      const link: CardLink = { type: 'live', id: roomId, url: `https://live.bilibili.com/${roomId}` }
+      const card = await this.resolveLive(link).catch(() => {
+        this.signal?.throwIfAborted()
+        return this.enrichCardAuthor(liveCard(link, details, { mid: uid, ...profile }), true)
+      })
+      card.publishedAt = start ?? card.publishedAt ?? Math.floor(Date.now() / 1000)
+      card.liveStatus ??= 1
       feed.events.push({ key: `live:${uid}:${session}:${generation}`, cursor: String(generation), card, kind: 'live' })
     }
   }
