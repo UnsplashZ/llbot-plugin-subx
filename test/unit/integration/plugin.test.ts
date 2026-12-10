@@ -3,6 +3,7 @@ import { mkdir } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { createTestApp, type TestApp } from '@luckylillia-dev/plugin-sdk/testing'
 import { BiliVideoDownloader, ExternalMediaDownloader, MediaDownloadError } from '../../../src/core/media/index.js'
+import type { ImageLoaderOptions } from '../../../src/core/renderer/images.js'
 
 const mocks = vi.hoisted(() => ({
   resolve: vi.fn(),
@@ -12,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   getAccountInfo: vi.fn(),
   userFeed: vi.fn(),
   rendererOptions: vi.fn(),
+  imageOptions: vi.fn(),
 }))
 vi.mock('../../../src/core/bilibili/client.js', () => ({ BiliClient: class {
   resolve = mocks.resolve
@@ -24,7 +26,10 @@ vi.mock('../../../src/core/bilibili/auth.js', () => ({ BiliAuth: class {
   generateQr = mocks.qr
 } }))
 vi.mock('../../../src/core/renderer/index.js', () => ({
-  CardRenderer: class { constructor(_http: unknown, options: unknown) { mocks.rendererOptions(options) } render = mocks.render },
+  CardRenderer: class { constructor(_http: unknown, options: unknown, _storage: unknown, imageOptions?: ImageLoaderOptions) {
+    mocks.rendererOptions(options)
+    mocks.imageOptions(imageOptions)
+  } render = mocks.render },
   renderQr: vi.fn(async () => Buffer.from('qr')),
   formatText: (card: { title: string; url: string }) => `${card.title}\n${card.url}`,
 }))
@@ -46,6 +51,7 @@ beforeEach(async () => {
   mocks.getAccountInfo.mockReset().mockResolvedValue({ loggedIn: false })
   mocks.userFeed.mockReset().mockResolvedValue({ events: [], cursors: {} })
   mocks.rendererOptions.mockClear()
+  mocks.imageOptions.mockClear()
   app = await createTestApp()
 })
 afterEach(async () => {
@@ -257,5 +263,20 @@ describe('real SDK host integration', () => {
     expect(warnings).toContain('code=-352')
     expect(warnings).toContain('HTTP failed')
     expect(warnings).not.toMatch(/private-session|private-refresh|private-xhs|private-url/)
+  })
+  it('connects final image failures to the plugin warning logger', async () => {
+    const log = app!.ctx.logger('subx')
+    const messages: { type: string; args: unknown[] }[] = []
+    const logging = log as unknown as { service: { exporters: Map<string, { export: (message: typeof messages[number]) => void }> } }
+    logging.service.exporters.set('subx-image-test', { export: message => messages.push(message) })
+    await load()
+    await app!.bot().receive('/subx帮助')
+    const imageOptions = mocks.imageOptions.mock.calls[0][0] as ImageLoaderOptions
+    expect(imageOptions.onFailure).toBeTypeOf('function')
+    imageOptions.onFailure!({ url: 'https://i1.hdslb.com/bfs/new_dyn/long.jpg', reason: 'max_dimension', width: 1920, height: 15388, maxDimension: 4096 })
+    const warnings = messages.filter(message => message.type === 'warn').flatMap(message => message.args).join(' ')
+    expect(warnings).toContain('SubX image load failed')
+    expect(warnings).toContain('"reason":"max_dimension"')
+    expect(warnings).toContain('"height":15388')
   })
 })

@@ -139,7 +139,9 @@ export function apply(ctx: Context, config: Config): void {
       const key = JSON.stringify(rendering)
       let renderer = renderers.get(key)
       if (!renderer) {
-        renderer = new CardRenderer(http, rendering, ctx.storage)
+        renderer = new CardRenderer(http, rendering, ctx.storage, {
+          onFailure: failure => log.warn(`SubX image load failed; ${JSON.stringify(failure)}`),
+        })
         renderers.set(key, renderer)
       }
       const png = await renderer.render(data)

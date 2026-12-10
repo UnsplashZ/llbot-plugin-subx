@@ -217,8 +217,8 @@ export function buildCardLayout(card: CardData, theme: CardTheme, assets: Map<st
       const asset = resolve(url)
       if (!asset) return []
       const source = [data.cover, ...(data.images ?? [])].find(pic => pic?.url.trim() === url)
-      const width = source?.width && source.width > 0 ? source.width : asset.width
-      const height = source?.height && source.height > 0 ? source.height : asset.height
+      const width = source?.width && source.width > 0 ? source.width : asset.sourceDimensions?.width ?? asset.width
+      const height = source?.height && source.height > 0 ? source.height : asset.sourceDimensions?.height ?? asset.height
       const motion = /\.gif(?:[?#]|$)/i.test(url) || asset.mime === 'image/gif'
         || data.media?.some(media => media.type === 'live_photo' && (media.poster ?? media.url).trim() === url)
       return [{ asset, width, height, motion }]
@@ -237,7 +237,8 @@ export function buildCardLayout(card: CardData, theme: CardTheme, assets: Map<st
     const columns = external || visible.length === 2 || visible.length === 4 ? 2 : 3
     const cell = single ? width : (width - (columns - 1) * 12) / columns
     return box({ flexWrap: 'wrap', gap: 12, width }, visible.map((photo, index) => {
-      const height = single ? Math.min(1500, Math.round(width * photo.height / photo.width)) : cell
+      const ratio = photo.asset.cropped ? photo.asset.height / photo.asset.width : photo.height / photo.width
+      const height = single ? Math.min(1500, Math.round(width * ratio)) : cell
       const remaining = external && index === limit - 1 ? total - limit : 0
       const badge = [photo.motion ? (data.type === 'douyin_live_photo' ? '实况' : '动图') : '', photo.height / photo.width >= 1.8 ? '长图' : ''].filter(Boolean).join(' · ')
       return box({ position: 'relative', width: cell, height, borderRadius: single ? 18 : 10, overflow: 'hidden' }, [

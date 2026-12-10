@@ -109,7 +109,7 @@ describe('redirects and streaming', () => {
   })
   it.each([{ headers: { 'content-length': '5' } }, { chunks: ['é', 'abc'] }])('stops oversized responses', async reply => {
     const { client, responses, requests } = transport([reply])
-    await expect(client.request('https://a.test/', { maxBytes: 4 })).rejects.toMatchObject({ code: 'RESPONSE_TOO_LARGE' })
+    await expect(client.request('https://a.test/', { maxBytes: 4 })).rejects.toMatchObject({ code: 'RESPONSE_TOO_LARGE', bytes: 5 })
     expect(responses[0].destroyed).toBe(true)
     expect(requests[0].destroy).toHaveBeenCalled()
   })

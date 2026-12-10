@@ -7,7 +7,7 @@ import satori, { type SatoriNode } from 'satori'
 import { describe, expect, it, vi } from 'vitest'
 import { CardRenderer, formatText, renderQr } from '../../../src/core/renderer/index.js'
 import { formatTimestamp } from '../../../src/core/renderer/format.js'
-import { collectCardImageUrls, ImageLoader, inspectRasterImage } from '../../../src/core/renderer/images.js'
+import { collectCardImages, collectCardImageUrls, ImageLoader, inspectRasterImage } from '../../../src/core/renderer/images.js'
 import { buildCardLayout, type Element } from '../../../src/core/renderer/layout.js'
 import { iconUri, typeIconUri, verifyIconUri } from '../../../src/core/renderer/icons.js'
 import { isNightModeActive, resolveCardTheme, type RendererOptions } from '../../../src/core/renderer/theme.js'
@@ -58,6 +58,51 @@ function decoratedCard(width = 400): CardData {
 }
 
 describe('original card layout contracts', () => {
+  it.each([1, 3, 9])('renders CDN header previews cleanly and retains long-image badges for %i images', async count => {
+    const png = new PNG({ width: 1080, height: 1620 })
+    const bands = [[240, 35, 70, 255], [40, 180, 80, 255], [20, 160, 240, 255]]
+    for (let y = 0; y < png.height; y++) {
+      for (let x = 0; x < png.width; x++) png.data.set(bands[Math.floor(y / 540)], 4 * (y * png.width + x))
+    }
+    const body = PNG.sync.write(png)
+    const images = Array.from({ length: count }, (_, index) => ({ url: `https://i1.hdslb.com/bfs/new_dyn/${index}.jpg`, width: 1920, height: 15388 }))
+    const card: CardData = { ...simple, type: 'dynamic', images }
+    const request = vi.fn<HttpClient['request']>().mockImplementation(async url => ({ url, status: 200, headers: new Headers(), body }))
+    const http = { ...offlineHttp, request }
+    const assets = await new ImageLoader(http).loadMany(collectCardImages(card))
+    const tree = buildCardLayout(card, resolveCardTheme(card, options), assets, true)
+    const pictures = find(tree, count === 1 ? 'single-image' : 'grid-image')
+    expect(pictures).toHaveLength(count)
+    for (const picture of pictures) {
+      const width = count === 1 ? 994 : (994 - 24) / 3
+      expect(picture.props.style).toMatchObject({ width, height: count === 1 ? 1491 : width, objectFit: 'cover', objectPosition: 'top' })
+    }
+    expect(find(tree, 'image-type-badge').map(words)).toEqual(Array(count).fill('长图'))
+    request.mockClear()
+    const onFailure = vi.fn()
+    const cards = new CardRenderer(http, options, undefined, { onFailure })
+    const rendered = PNG.sync.read(await cards.render(card))
+    expect(rendered.width).toBe(1100)
+    // Single-image mode displays the full 2:3 header crop; square grid cells cover from the top without side letterboxing.
+    const expectedBands = count === 1 ? bands : bands.slice(0, 2)
+    for (const band of expectedBands) expect(countPixels(rendered, band)).toBeGreaterThan(10_000)
+    expect(request.mock.calls.map(([url]) => url)).toEqual(images.map(image => `${image.url}@1080w_1620h_!header.jpg`))
+    expect(onFailure).not.toHaveBeenCalled()
+  })
+  it('preserves the long-image badge after inspecting an original without card dimensions', async () => {
+    const url = 'https://i1.hdslb.com/bfs/new_dyn/unknown.jpg'
+    const oversized = Buffer.from(artwork.url.split(',')[1], 'base64')
+    oversized.writeUInt32BE(1920, 16)
+    oversized.writeUInt32BE(15388, 20)
+    const request = vi.fn<HttpClient['request']>()
+      .mockResolvedValueOnce({ url, status: 200, headers: new Headers(), body: oversized })
+      .mockResolvedValueOnce({ url, status: 200, headers: new Headers(), body: Buffer.from(artwork.url.split(',')[1], 'base64') })
+    const card: CardData = { ...simple, type: 'dynamic', images: [{ url }] }
+    const assets = await new ImageLoader({ ...offlineHttp, request }).loadMany(collectCardImages(card))
+    const tree = buildCardLayout(card, resolveCardTheme(card, options), assets, true)
+    expect(find(tree, 'image-type-badge').map(words)).toEqual(['长图'])
+    expect(find(tree, 'single-image')[0].props.style).toMatchObject({ objectFit: 'cover', objectPosition: 'top' })
+  })
   it('places the illustrated badge outside the translucent card and omits the watermark and QR footer', async () => {
     const card = { ...primaryCards[0], id: 'hidden-id', url: 'https://example.test/hidden' }
     const tree = await layout(card)

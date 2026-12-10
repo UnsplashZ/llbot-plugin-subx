@@ -103,12 +103,13 @@ export function sanitizeUrlForError(rawUrl: string): string {
 export class NetworkError extends Error {
   readonly code: NetworkErrorCode
   readonly status?: number
+  readonly bytes?: number
   readonly safeUrl?: string
 
   constructor(
     code: NetworkErrorCode,
     message: string,
-    options: { status?: number; url?: string; cause?: unknown } = {},
+    options: { status?: number; bytes?: number; url?: string; cause?: unknown } = {},
   ) {
     const safeUrl = options.url ? sanitizeUrlForError(options.url) : undefined
     const fullMessage = safeUrl ? `${message} (${safeUrl})` : message
@@ -116,6 +117,7 @@ export class NetworkError extends Error {
     this.name = 'NetworkError'
     this.code = code
     this.status = options.status
+    this.bytes = options.bytes
     this.safeUrl = safeUrl
   }
 }
@@ -682,7 +684,7 @@ export class SafeHttpClient implements HttpClient {
                 new NetworkError(
                   'RESPONSE_TOO_LARGE',
                   `Response exceeds maxBytes (${params.maxBytes})`,
-                  { url: target.parsed.href, status },
+                  { url: target.parsed.href, status, bytes: declaredLength },
                 ),
               )
               return
@@ -734,7 +736,7 @@ export class SafeHttpClient implements HttpClient {
                   new NetworkError(
                     'RESPONSE_TOO_LARGE',
                     `Response exceeded maxBytes (${params.maxBytes})`,
-                    { url: target.parsed.href, status },
+                    { url: target.parsed.href, status, bytes: totalBytes },
                   ),
                 )
                 return

@@ -103,4 +103,14 @@ describe('image color extraction', () => {
     const image = (await loader.load(`data:image/png;base64,${buffer.toString('base64')}`))!
     expect(await extractContentColor(image)).toBe('#28B450')
   })
+  it('samples a CDN preview through its original URL without another download', async () => {
+    const url = 'https://i1.hdslb.com/bfs/new_dyn/long.png'
+    const body = Buffer.from(imageUri([[40, 180, 80, 255]]).split(',')[1], 'base64')
+    const request = vi.fn(offlineHttp.request).mockResolvedValue({ url, status: 200, headers: new Headers(), body })
+    const data = { ...card, cover: { url, width: 1920, height: 15388 } }
+    const assets = await new ImageLoader({ ...offlineHttp, request }).loadMany([data.cover])
+    expect([...assets.keys()]).toEqual([url])
+    expect(await resolveContentColors(data, assets)).toEqual(['#28B450'])
+    expect(request).toHaveBeenCalledExactlyOnceWith(`${url}@1080w_1620h_!header.png`, expect.any(Object))
+  })
 })
